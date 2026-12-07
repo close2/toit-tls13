@@ -99,7 +99,7 @@ test-fragmented-reads-and-multi-record-writes:
     expect-equals payload received.bytes
     expect reader.is-peer-closed
 
-test-padding-ccs-and-coalesced-records:
+test-padding-ccs-and-empty-records:
   reader-pipe := PipeReader_
   writer-pipe := PipeWriter_ reader-pipe
   suite := TLS-AES-256-GCM-SHA384
@@ -116,7 +116,16 @@ test-padding-ccs-and-coalesced-records:
   // Inject dummy ChangeCipherSpec before encrypted record.
   writer-pipe.write #[RECORD-TYPE-CHANGE-CIPHER-SPEC, 3, 3, 0, 1, 1]
 
-  // Manually craft an encrypted record with inner content type 23 + 19 bytes of zero padding.
+  // Empty app_data record followed by padded "hello" record.
+  inner-empty := ByteArray 6
+  inner-empty[0] = RECORD-TYPE-APPLICATION-DATA
+  wire-len-e := inner-empty.size + suite.tag-size
+  header-e := #[RECORD-TYPE-APPLICATION-DATA, 3, 3, (wire-len-e >> 8) & 0xff, wire-len-e & 0xff]
+  enc-e := suite.new-encryptor write-keys.key write-keys.next-nonce
+  ct-e := enc-e.encrypt inner-empty --authenticated-data=header-e
+  writer-pipe.write header-e
+  writer-pipe.write ct-e
+
   inner := ByteArray (5 + 1 + 19)
   inner.replace 0 "hello".to-byte-array
   inner[5] = RECORD-TYPE-APPLICATION-DATA
@@ -127,26 +136,25 @@ test-padding-ccs-and-coalesced-records:
   writer-pipe.write header
   writer-pipe.write ct
 
-  // Second record in the same pipe: zero-length app data + 5 bytes padding, followed by real data.
-  inner2 := ByteArray 6
-  inner2[0] = RECORD-TYPE-APPLICATION-DATA
-  wire-len2 := inner2.size + suite.tag-size
-  header2 := #[RECORD-TYPE-APPLICATION-DATA, 3, 3, (wire-len2 >> 8) & 0xff, wire-len2 & 0xff]
-  enc2 := suite.new-encryptor write-keys.key write-keys.next-nonce
-  ct2 := enc2.encrypt inner2 --authenticated-data=header2
-  writer-pipe.write header2
-  writer-pipe.write ct2
-
   rec1 := reader.read-encrypted
   expect-not-null rec1
   expect-equals RECORD-TYPE-APPLICATION-DATA rec1.content-type
   expect-equals "hello" rec1.read-all.to-string
 
-  rec2 := reader.read-encrypted
-  expect-not-null rec2
-  expect-equals 0 rec2.read-all.size
+  // Empty inner handshake record MUST be rejected (RFC 8446 §5.4).
+  inner-hs := #[RECORD-TYPE-HANDSHAKE, 0, 0]
+  wire-hs := inner-hs.size + suite.tag-size
+  hdr-hs := #[RECORD-TYPE-APPLICATION-DATA, 3, 3, (wire-hs >> 8) & 0xff, wire-hs & 0xff]
+  enc-hs := suite.new-encryptor write-keys.key write-keys.next-nonce
+  ct-hs := enc-hs.encrypt inner-hs --authenticated-data=hdr-hs
+  writer-pipe.write hdr-hs
+  writer-pipe.write ct-hs
 
-test-bad-tag-and-record-size-limit:
+  err-hs := catch: reader.read-encrypted
+  expect (err-hs is TlsAlertException)
+  expect-equals ALERT-UNEXPECTED-MESSAGE (err-hs as TlsAlertException).description
+
+test-bad-tag-and-early-record-size-limit:
   reader-pipe := PipeReader_
   writer-pipe := PipeWriter_ reader-pipe
 
@@ -174,23 +182,87 @@ test-bad-tag-and-record-size-limit:
   expect (err is TlsAlertException)
   expect-equals ALERT-BAD-RECORD-MAC (err as TlsAlertException).description
 
-  // Test record_size_limit overflow (64 bytes inner max -> 64 bytes plaintext + 1 type = 65 > 64).
+  // M1: Early record_size_limit enforcement rejects oversized header BEFORE decrypting tag.
   reader2-pipe := PipeReader_
-  writer2 := RecordWriter (PipeWriter_ reader2-pipe) TLS-AES-256-GCM-SHA384
+  writer2 := PipeWriter_ reader2-pipe
   reader2 := RecordReader reader2-pipe TLS-AES-256-GCM-SHA384
-  writer2.set-write-keys (make-key-pair TLS-AES-256-GCM-SHA384 0x88)
   reader2.set-read-keys (make-key-pair TLS-AES-256-GCM-SHA384 0x88)
   reader2.set-local-record-size-limit 64
 
-  writer2.write-encrypted (ByteArray 64: 0x41) --content-type=RECORD-TYPE-APPLICATION-DATA
+  // wire-len = 65 + 16 = 81 > 64 + 16; send only header without body to prove header-time rejection.
+  writer2.write #[RECORD-TYPE-APPLICATION-DATA, 3, 3, 0, 81]
   overflow-err := catch:
     reader2.read-encrypted
   expect-not-null overflow-err
   expect (overflow-err is TlsAlertException)
   expect-equals ALERT-RECORD-OVERFLOW (overflow-err as TlsAlertException).description
 
+test-h3-h5-alert-ccs-eof-and-truncation:
+  suite := TLS-AES-256-GCM-SHA384
+
+  // H3.1: Unencrypted outer alert rejected once encrypted (allow-plaintext-alerts=false).
+  p1 := PipeReader_
+  w1 := PipeWriter_ p1
+  r1 := RecordReader p1 suite
+  r1.set-read-keys (make-key-pair suite 0x11)
+  w1.write #[RECORD-TYPE-ALERT, 3, 3, 0, 2, ALERT-LEVEL-FATAL, ALERT-DECODE-ERROR]
+  e1 := catch: r1.read-encrypted
+  expect (e1 is TlsAlertException)
+  expect-equals ALERT-UNEXPECTED-MESSAGE (e1 as TlsAlertException).description
+
+  // H3.2: > 2 dummy CCS records rejected.
+  p2 := PipeReader_
+  w2 := PipeWriter_ p2
+  r2 := RecordReader p2 suite
+  r2.allow-ccs = true
+  r2.set-read-keys (make-key-pair suite 0x12)
+  3.repeat: w2.write #[RECORD-TYPE-CHANGE-CIPHER-SPEC, 3, 3, 0, 1, 1]
+  e2 := catch: r2.read-encrypted
+  expect (e2 is TlsAlertException)
+  expect-equals ALERT-UNEXPECTED-MESSAGE (e2 as TlsAlertException).description
+
+  // H3.3: > 16 consecutive user_canceled alerts rejected.
+  p3 := PipeReader_
+  w3 := RecordWriter (PipeWriter_ p3) suite
+  r3 := RecordReader p3 suite
+  w3.set-write-keys (make-key-pair suite 0x13)
+  r3.set-read-keys (make-key-pair suite 0x13)
+  17.repeat: w3.write-alert ALERT-LEVEL-WARNING ALERT-USER-CANCELED
+  e3 := catch: r3.read-encrypted
+  expect (e3 is TlsAlertException)
+  expect-equals ALERT-UNEXPECTED-MESSAGE (e3 as TlsAlertException).description
+
+  // H3.4: Plaintext close_notify in read-plaintext-handshake-chunk returns null immediately.
+  p4 := PipeReader_
+  w4 := PipeWriter_ p4
+  r4 := RecordReader p4 suite
+  w4.write #[RECORD-TYPE-ALERT, 3, 3, 0, 2, ALERT-LEVEL-WARNING, ALERT-CLOSE-NOTIFY]
+  expect-null r4.read-plaintext-handshake-chunk
+  expect r4.is-peer-closed
+
+  // H5.1: 1..4 trailing bytes at EOF raise ALERT-DECODE-ERROR.
+  p5 := PipeReader_
+  w5 := PipeWriter_ p5
+  r5 := RecordReader p5 suite
+  r5.set-read-keys (make-key-pair suite 0x14)
+  w5.write #[RECORD-TYPE-APPLICATION-DATA, 3, 3, 0]
+  w5.close
+  e5 := catch: r5.read-encrypted
+  expect (e5 is TlsAlertException)
+  expect-equals ALERT-DECODE-ERROR (e5 as TlsAlertException).description
+
+  // H5.2: Clean TCP FIN without close_notify raises UNEXPECTED_END_OF_READER when require-close-notify=true.
+  p6 := PipeReader_
+  w6 := PipeWriter_ p6
+  r6 := RecordReader p6 suite
+  r6.set-read-keys (make-key-pair suite 0x15)
+  w6.close
+  e6 := catch: r6.read-encrypted
+  expect-equals io.Reader.UNEXPECTED-END-OF-READER e6
+
 main:
   test-fragmented-reads-and-multi-record-writes
-  test-padding-ccs-and-coalesced-records
-  test-bad-tag-and-record-size-limit
-  print "record_test: ALL PASSED"
+  test-padding-ccs-and-empty-records
+  test-bad-tag-and-early-record-size-limit
+  test-h3-h5-alert-ccs-eof-and-truncation
+  print "record-test: ALL PASSED"

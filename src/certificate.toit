@@ -18,6 +18,18 @@ Server X.509 certificate chain and matching ECDSA private key (`secp384r1` or `s
 class CertificateChain:
   static OID-SECP384R1_ ::= #[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22]
   static OID-SECP521R1_ ::= #[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23]
+  static SPKI-P384-PREFIX_ ::= #[
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86,
+    0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+    0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+  ]
+  static SPKI-P384-SIZE_ ::= 120
+  static SPKI-P521-PREFIX_ ::= #[
+    0x30, 0x81, 0x9b, 0x30, 0x10, 0x06, 0x07, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05,
+    0x2b, 0x81, 0x04, 0x00, 0x23, 0x03, 0x81, 0x86, 0x00,
+  ]
+  static SPKI-P521-SIZE_ ::= 158
   static SERVER-CONTEXT_ ::= "TLS 1.3, server CertificateVerify"
   static CLIENT-CONTEXT_ ::= "TLS 1.3, client CertificateVerify"
 
@@ -31,7 +43,8 @@ class CertificateChain:
   /**
   Creates a certificate chain from pre-encoded DER $certificates and a parsed $private-key.
 
-  The $private-key must use `secp384r1` (`P-384`) or `secp521r1` (`P-521`).
+  The $private-key must use `secp384r1` (`P-384`) or `secp521r1` (`P-521`), and
+  its public key must match the leaf certificate `certificates[0]`.
   */
   constructor --.certificates/List --.private-key/EcKey --signature-scheme/int?=null:
     if certificates.is-empty:
@@ -44,6 +57,7 @@ class CertificateChain:
     detected := detect-signature-scheme_ private-key.der
     if signature-scheme and signature-scheme != detected:
       throw "INVALID_ARGUMENT: signature-scheme does not match private key curve"
+    verify-leaf-matches-key_ (certificates[0] as ByteArray) private-key detected
     this.signature-scheme = detected
 
   /**
@@ -74,23 +88,43 @@ class CertificateChain:
     return private-key.sign-digest digest --hash=hash-alg
 
   static detect-signature-scheme_ der/ByteArray -> int:
-    if contains-bytes_ der OID-SECP384R1_:
+    if (find-bytes_ der OID-SECP384R1_ 0) >= 0:
       return SIGNATURE-ECDSA-SECP384R1-SHA384
-    if contains-bytes_ der OID-SECP521R1_:
+    if (find-bytes_ der OID-SECP521R1_ 0) >= 0:
       return SIGNATURE-ECDSA-SECP521R1-SHA512
     throw "UNSUPPORTED_CERTIFICATE_CURVE: secp384r1 or secp521r1 required"
 
-  static contains-bytes_ haystack/ByteArray needle/ByteArray -> bool:
-    if needle.size > haystack.size: return false
+  static verify-leaf-matches-key_ leaf-der/ByteArray private-key/EcKey scheme/int -> none:
+    spki-prefix := scheme == SIGNATURE-ECDSA-SECP384R1-SHA384 ? SPKI-P384-PREFIX_ : SPKI-P521-PREFIX_
+    spki-size := scheme == SIGNATURE-ECDSA-SECP384R1-SHA384 ? SPKI-P384-SIZE_ : SPKI-P521-SIZE_
+    hash-alg := scheme == SIGNATURE-ECDSA-SECP384R1-SHA384 ? EcKey.SHA-384 : EcKey.SHA-512
+    probe-digest := ByteArray (scheme == SIGNATURE-ECDSA-SECP384R1-SHA384 ? 48 : 64)
+    probe-sig := private-key.sign-digest probe-digest --hash=hash-alg
+
+    offset := 0
+    while true:
+      idx := find-bytes_ leaf-der spki-prefix offset
+      if idx < 0: break
+      if idx + spki-size <= leaf-der.size:
+        verified := false
+        catch --unwind=(: it == "ALLOCATION_FAILED"):
+          leaf-pub := EcKey.parse-public leaf-der[idx .. idx + spki-size]
+          verified = leaf-pub.verify-digest probe-digest probe-sig --hash=hash-alg
+        if verified: return
+      offset = idx + 1
+    throw "CERTIFICATE_KEY_MISMATCH: leaf certificate does not match private key"
+
+  static find-bytes_ haystack/ByteArray needle/ByteArray start/int -> int:
+    if needle.size > haystack.size or start < 0: return -1
     limit := haystack.size - needle.size
-    for i := 0; i <= limit; i++:
+    for i := start; i <= limit; i++:
       matched := true
       for j := 0; j < needle.size; j++:
         if haystack[i + j] != needle[j]:
           matched = false
           break
-      if matched: return true
-    return false
+      if matched: return i
+    return -1
 
   static parse-pem-certificates_ pem/string -> List:
     BEGIN ::= "-----BEGIN CERTIFICATE-----"

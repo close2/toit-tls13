@@ -43,8 +43,12 @@ TLS 1.3 socket implementing `net.tcp.Socket` over an underlying TCP socket.
 
 The TLS 1.3 handshake runs lazily on the first `in.read`/`out.write` (or eagerly
 via $handshake) so `ServerSocket.accept` never blocks on stalled clients.
+When `no-delay = false` is set, writes are coalesced up to 1024 bytes before
+encrypting a TLS record, preventing per-token HTTP header record fragmentation.
 */
 class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implements tcp.Socket:
+  static CORK-SIZE_ ::= 1024
+
   raw-socket_/tcp.Socket
   handshake-runner_/Lambda
 
@@ -70,11 +74,21 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
   active-record_/DecryptedRecord? := null
   handshake-frag-buffer_/ByteArray? := null
 
+  corked_/bool := false
+  cork-buf_/ByteArray? := null
+  cork-len_/int := 0
+
   /**
   Creates a TLS 1.3 socket wrapping $raw-socket_ with a custom $handshake-runner_
-  returning $HandshakeSession? (`null` indicates clean EOF before `ClientHello`).
+  taking `(raw-socket allow-empty-eof)` and returning $HandshakeSession?
+  (`null` indicates clean EOF before `ClientHello`).
   */
   constructor.with-handshake .raw-socket_ .handshake-runner_:
+    add-finalizer this:: this.close-silent_
+
+  /** Negotiated cipher suite, or `null` before handshake completion. */
+  cipher-suite -> CipherSuite?:
+    return suite_
 
   /** Negotiated ALPN protocol, or `null` if none was negotiated. */
   alpn-protocol -> string?:
@@ -87,6 +101,10 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
   /** Whether this connection resumed a previous session via PSK. */
   session-resumed -> bool:
     return session-resumed_
+
+  /** Whether the peer cleanly terminated the stream with TLS `close_notify`. */
+  received-close-notify -> bool:
+    return record-reader_ != null and record-reader_.is-peer-closed
 
   /**
   Explicitly completes the TLS 1.3 handshake if it has not completed yet.
@@ -102,17 +120,12 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
         return not eof-before-handshake_
       if closed_:
         throw "CONNECTION_CLOSED"
-      if allow-empty-eof and not raw-socket_.in.try-ensure-buffered 1:
-        eof-before-handshake_ = true
-        handshake-completed_ = true
-        close-silent_
-        return false
 
       prev-no-delay := raw-socket_.no-delay
       catch: raw-socket_.no-delay = true
       session/HandshakeSession? := null
       try:
-        res := handshake-runner_.call raw-socket_
+        res := handshake-runner_.call raw-socket_ allow-empty-eof
         if res: session = res as HandshakeSession
       finally: | is-exception _ |
         catch: raw-socket_.no-delay = prev-no-delay
@@ -156,13 +169,20 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
           active-record_ = null
 
         rec := record-reader_.read-encrypted
-        if not rec: return null
+        if not rec:
+          if handshake-frag-buffer_:
+            throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Truncated post-handshake message before EOF")
+          return null
 
         if rec.content-type == RECORD-TYPE-APPLICATION-DATA:
+          if handshake-frag-buffer_:
+            throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Application data interleaved with handshake fragment")
+          record-reader_.reset-control-record-count
           active-record_ = rec
           continue
 
         if rec.content-type == RECORD-TYPE-HANDSHAKE:
+          record-reader_.note-control-record
           handle-post-handshake-bytes_ rec.read-all
           continue
 
@@ -175,32 +195,32 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
           close-resources_
 
   handle-post-handshake-bytes_ data/ByteArray -> none:
-    if data.size == 0: return
+    if data.size == 0:
+      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Empty post-handshake message")
     combined := handshake-frag-buffer_
         ? (combine-bytes_ handshake-frag-buffer_ data)
         : data
     handshake-frag-buffer_ = null
 
-    pos := 0
-    while pos + 4 <= combined.size:
-      msg-type := combined[pos]
-      body-len := (combined[pos + 1] << 16) | (combined[pos + 2] << 8) | combined[pos + 3]
-      if pos + 4 + body-len > combined.size:
-        break
-      body := combined[pos + 4 .. pos + 4 + body-len]
-      pos += 4 + body-len
-      if msg-type == HS-KEY-UPDATE:
-        handle-key-update_ body
-      else:
-        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected post-handshake message $msg-type")
+    if combined[0] != HS-KEY-UPDATE:
+      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected post-handshake message $combined[0]")
+    if combined.size < 4:
+      handshake-frag-buffer_ = combined.copy
+      return
 
-    if pos < combined.size:
-      handshake-frag-buffer_ = combined[pos..].copy
+    body-len := (combined[1] << 16) | (combined[2] << 8) | combined[3]
+    if body-len != 1:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid KeyUpdate length $body-len")
+    if combined.size < 5:
+      handshake-frag-buffer_ = combined.copy
+      return
+    if combined.size > 5:
+      // RFC 8446 Section 5.1: KeyUpdate must align on a record boundary.
+      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes span KeyUpdate boundary")
 
-  handle-key-update_ body/ByteArray -> none:
-    if body.size != 1:
-      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid KeyUpdate length")
-    req := body[0]
+    handle-key-update_ combined[4]
+
+  handle-key-update_ req/int -> none:
     if req != 0 and req != 1:
       throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid KeyUpdate request_update value")
 
@@ -212,12 +232,10 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     if req == 1 and not write-closed_ and not closed_:
       write-mutex_.do:
         if not write-closed_ and not closed_:
+          flush-corked-locked_
           ku := build-key-update --request-update=false
-          record-writer_.write-encrypted ku --content-type=RECORD-TYPE-HANDSHAKE
-          next-write := key-schedule_.derive-next-application-secret write-secret_
-          write-secret_.fill 0
-          write-secret_ = next-write
-          record-writer_.set-write-keys (TrafficKeys.from-secret suite_ write-secret_)
+          write-encrypted-checked_ ku 0 ku.size --content-type=RECORD-TYPE-HANDSHAKE
+          rotate-write-keys-locked_
 
   /** Deprecated. Use $(out).write. */
   write data/io.Data from/int=0 to/int=data.byte-size -> int:
@@ -229,8 +247,46 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     if to == from: return 0
     write-mutex_.do:
       if closed_ or write-closed_: throw "CONNECTION_CLOSED"
-      return record-writer_.write-encrypted data from to --content-type=RECORD-TYPE-APPLICATION-DATA
+      if corked_:
+        if not cork-buf_:
+          cork-buf_ = ByteArray CORK-SIZE_
+        pos := from
+        while pos < to:
+          space := CORK-SIZE_ - cork-len_
+          take := min space (to - pos)
+          data.write-to-byte-array cork-buf_ --at=cork-len_ pos (pos + take)
+          cork-len_ += take
+          pos += take
+          if cork-len_ == CORK-SIZE_:
+            write-encrypted-checked_ cork-buf_ 0 cork-len_
+            cork-len_ = 0
+        return to - from
+      flush-corked-locked_
+      return write-encrypted-checked_ data from to
     return 0
+
+  flush-corked-locked_ -> none:
+    if cork-len_ > 0 and cork-buf_:
+      len := cork-len_
+      cork-len_ = 0
+      write-encrypted-checked_ cork-buf_ 0 len
+
+  write-encrypted-checked_
+      data/io.Data
+      from/int
+      to/int
+      --content-type/int=RECORD-TYPE-APPLICATION-DATA -> int:
+    if record-writer_.needs-key-update:
+      ku := build-key-update --request-update=false
+      record-writer_.write-encrypted ku --content-type=RECORD-TYPE-HANDSHAKE
+      rotate-write-keys-locked_
+    return record-writer_.write-encrypted data from to --content-type=content-type
+
+  rotate-write-keys-locked_ -> none:
+    next-write := key-schedule_.derive-next-application-secret write-secret_
+    write-secret_.fill 0
+    write-secret_ = next-write
+    record-writer_.set-write-keys (TrafficKeys.from-secret suite_ write-secret_)
 
   close-reader_ -> none:
     active-record_ = null
@@ -245,6 +301,7 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     if handshake-completed_ and record-writer_ and record-writer_.is-encrypted and not closed_:
       catch:
         write-mutex_.do:
+          flush-corked-locked_
           record-writer_.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
     catch: raw-socket_.out.close
 
@@ -256,6 +313,7 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
         write-closed_ = true
         catch:
           write-mutex_.do:
+            flush-corked-locked_
             record-writer_.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
     finally:
       critical-do --no-respect-deadline:
@@ -271,10 +329,18 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
       close-resources_
 
   close-resources_ -> none:
+    remove-finalizer this
     closed_ = true
     write-closed_ = true
+    corked_ = false
+    cork-len_ = 0
+    if cork-buf_:
+      cork-buf_.fill 0
+      cork-buf_ = null
     active-record_ = null
-    handshake-frag-buffer_ = null
+    if handshake-frag-buffer_:
+      handshake-frag-buffer_.fill 0
+      handshake-frag-buffer_ = null
     if record-writer_:
       record-writer_.close
       record-writer_ = null
@@ -299,10 +365,19 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     return raw-socket_.peer-address
 
   no-delay -> bool:
-    return raw-socket_.no-delay
+    return not corked_ and raw-socket_.no-delay
 
   no-delay= value/bool -> none:
-    raw-socket_.no-delay = value
+    if not value:
+      corked_ = true
+      raw-socket_.no-delay = false
+      return
+    corked_ = false
+    if handshake-completed_ and record-writer_ and record-writer_.is-encrypted and not write-closed_ and not closed_:
+      write-mutex_.do:
+        if not write-closed_ and not closed_:
+          flush-corked-locked_
+    raw-socket_.no-delay = true
 
   mtu -> int:
     return raw-socket_.mtu

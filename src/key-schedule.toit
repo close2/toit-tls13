@@ -68,6 +68,12 @@ class HandshakeSecrets:
       --.client-traffic-secret
       --.server-traffic-secret:
 
+  /** Zeroes all handshake secret buffers. */
+  clear -> none:
+    handshake-secret.fill 0
+    client-traffic-secret.fill 0
+    server-traffic-secret.fill 0
+
 /**
 Application traffic secrets derived from `master_secret`.
 */
@@ -95,6 +101,13 @@ class KeySchedule:
 
   constructor .suite:
     hasher_ = suite.new-hasher
+    empty-hash_ = suite.new-hasher.get
+    zeros_ = ByteArray suite.hash-size
+
+  /**
+  Constructs a key schedule seeded with an already-populated transcript $hasher_.
+  */
+  constructor.from-hasher .suite .hasher_:
     empty-hash_ = suite.new-hasher.get
     zeros_ = ByteArray suite.hash-size
 
@@ -150,6 +163,7 @@ class KeySchedule:
       --server-hello-transcript-hash/ByteArray -> HandshakeSecrets:
     derived := derive-secret suite early-secret "derived" empty-hash_
     hs-secret := hkdf-extract --ikm=shared-secret --salt=derived: suite.new-hmac it
+    derived.fill 0
     client-hs := derive-secret suite hs-secret "c hs traffic" server-hello-transcript-hash
     server-hs := derive-secret suite hs-secret "s hs traffic" server-hello-transcript-hash
     return HandshakeSecrets
@@ -167,6 +181,7 @@ class KeySchedule:
       --server-finished-transcript-hash/ByteArray -> ApplicationSecrets:
     derived := derive-secret suite handshake-secret "derived" empty-hash_
     master := hkdf-extract --ikm=zeros_ --salt=derived: suite.new-hmac it
+    derived.fill 0
     client-app := derive-secret suite master "c ap traffic" server-finished-transcript-hash
     server-app := derive-secret suite master "s ap traffic" server-finished-transcript-hash
     return ApplicationSecrets
@@ -205,6 +220,7 @@ class KeySchedule:
     finished-key := hkdf-expand-label suite base-key "finished" #[] suite.hash-size
     mac := suite.new-hmac finished-key
     mac.add transcript-hash
+    finished-key.fill 0
     return mac.get
 
   /**

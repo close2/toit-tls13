@@ -30,6 +30,18 @@ AEAD-CHUNK-SIZE_ ::= 512
 /** 5-byte TLS record header size. */
 RECORD-HEADER-SIZE ::= 5
 
+/** AES-GCM per-key record threshold before triggering automatic `KeyUpdate` (RFC 8446 Section 5.5). */
+AEAD-KEY-UPDATE-THRESHOLD ::= 1 << 24
+/** Hard AES-GCM per-key sequence cap (`< 2^24.5`, RFC 8446 Section 5.5). */
+AEAD-HARD-SEQUENCE-LIMIT ::= 23_700_000
+
+/** Maximum dummy ChangeCipherSpec records permitted during a handshake. */
+MAX-CCS-RECORDS_ ::= 2
+/** Maximum consecutive non-payload control records permitted before aborting. */
+MAX-CONTROL-RECORDS_ ::= 16
+/** Handshake flight coalescing buffer size. */
+HS-CORK-SIZE_ ::= 1024
+
 /**
 Per-direction AEAD key, IV, and 64-bit record sequence number (RFC 8446 Section 5.3).
 */
@@ -41,6 +53,7 @@ class TrafficKeys:
   constructor --key/ByteArray --iv/ByteArray:
     key_ = key
     iv_ = iv
+    add-finalizer this:: this.clear
 
   static from-secret suite/CipherSuite traffic-secret/ByteArray -> TrafficKeys:
     derived := (KeySchedule suite).derive-traffic-keys traffic-secret
@@ -50,12 +63,17 @@ class TrafficKeys:
     if not key_: throw "TRAFFIC_KEYS_CLEARED"
     return key_
 
+  /** Returns `true` when $seq_ has reached the RFC 8446 Section 5.5 rotation threshold. */
+  needs-key-update -> bool:
+    return seq_ >= AEAD-KEY-UPDATE-THRESHOLD
+
   /**
   Computes the 12-byte AEAD per-record nonce `iv XOR uint64_be(seq++)`.
   */
   next-nonce -> ByteArray:
     if not iv_: throw "TRAFFIC_KEYS_CLEARED"
-    if seq_ < 0: throw (TlsAlertException.fatal ALERT-INTERNAL-ERROR "Record sequence overflow")
+    if seq_ >= AEAD-HARD-SEQUENCE-LIMIT:
+      throw (TlsAlertException.fatal ALERT-INTERNAL-ERROR "AEAD record limit exceeded")
     nonce := iv_.copy
     seq := seq_++
     8.repeat:
@@ -65,6 +83,7 @@ class TrafficKeys:
 
   /** Zeroes and drops references to key material so GC can reclaim it. */
   clear -> none:
+    remove-finalizer this
     if key_:
       key_.fill 0
       key_ = null
@@ -118,6 +137,9 @@ class RecordWriter:
   write-keys_/TrafficKeys? := null
   max-plaintext-size_/int := DEFAULT-WRITE-RECORD-SIZE
 
+  hs-cork-buf_/ByteArray? := null
+  hs-cork-len_/int := 0
+
   constructor .writer_ .suite_ --max-plaintext-size/int=DEFAULT-WRITE-RECORD-SIZE:
     max-plaintext-size_ = clamp-record-size_ max-plaintext-size
 
@@ -129,6 +151,10 @@ class RecordWriter:
   /** Returns `true` once encrypted record writing is active. */
   is-encrypted -> bool:
     return write-keys_ != null
+
+  /** Returns `true` when the active write key should be rotated via `KeyUpdate`. */
+  needs-key-update -> bool:
+    return write-keys_ != null and write-keys_.needs-key-update
 
   /**
   Applies a peer's RFC 8449 `record_size_limit`.
@@ -163,6 +189,37 @@ class RecordWriter:
       write-encrypted #[level, description] --content-type=RECORD-TYPE-ALERT
     else:
       write-plaintext-alert level description
+
+  /**
+  Coalesces outgoing encrypted handshake flight bytes into `<= 1024` B records
+  to reduce packet and AEAD overhead during the server handshake flight.
+  */
+  write-handshake-flight data/io.Data from/int=0 to/int=data.byte-size -> none:
+    if to <= from: return
+    cap := min max-plaintext-size_ HS-CORK-SIZE_
+    if not hs-cork-buf_:
+      hs-cork-buf_ = ByteArray cap
+    pos := from
+    while pos < to:
+      space := cap - hs-cork-len_
+      take := min space (to - pos)
+      data.write-to-byte-array hs-cork-buf_ --at=hs-cork-len_ pos (pos + take)
+      hs-cork-len_ += take
+      pos += take
+      if hs-cork-len_ == cap:
+        write-encrypted hs-cork-buf_ 0 hs-cork-len_ --content-type=RECORD-TYPE-HANDSHAKE
+        hs-cork-len_ = 0
+
+  /** Flushes any buffered handshake flight bytes and zeroes the temporary cork buffer. */
+  flush-handshake-flight -> none:
+    if hs-cork-buf_:
+      try:
+        if hs-cork-len_ > 0:
+          write-encrypted hs-cork-buf_ 0 hs-cork-len_ --content-type=RECORD-TYPE-HANDSHAKE
+      finally:
+        hs-cork-buf_.fill 0
+        hs-cork-buf_ = null
+        hs-cork-len_ = 0
 
   /**
   Encrypts and writes $data[from..to] as one or more TLSInnerPlaintext records
@@ -214,8 +271,12 @@ class RecordWriter:
         encryptor.close
     return to - from
 
-  /** Clears retained traffic keys. */
+  /** Clears retained traffic keys and any handshake cork buffer. */
   close -> none:
+    if hs-cork-buf_:
+      hs-cork-buf_.fill 0
+      hs-cork-buf_ = null
+      hs-cork-len_ = 0
     if write-keys_:
       write-keys_.clear
       write-keys_ = null
@@ -234,12 +295,16 @@ class RecordReader:
   suite_/CipherSuite
   read-keys_/TrafficKeys? := null
   allow-ccs/bool := false
+  allow-plaintext-alerts/bool := false
+  require-close-notify/bool := true
   local-record-size-limit_/int? := null
 
   plaintext-hs-remaining_/int := 0
   peer-closed_/bool := false
+  ccs-count_/int := 0
+  control-record-count_/int := 0
 
-  constructor .reader_ .suite_:
+  constructor .reader_ .suite_ --.require-close-notify=true:
 
   /** Installs or rotates AEAD read keys (resets sequence number to 0). */
   set-read-keys keys/TrafficKeys -> none:
@@ -254,23 +319,36 @@ class RecordReader:
   is-peer-closed -> bool:
     return peer-closed_
 
+  /** Tracks consecutive non-payload control records and aborts floods. */
+  note-control-record -> none:
+    control-record-count_++
+    if control-record-count_ > MAX-CONTROL-RECORDS_:
+      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Too many consecutive control records")
+
+  /** Resets the consecutive control-record counter when application data arrives. */
+  reset-control-record-count -> none:
+    control-record-count_ = 0
+
   /**
   Streams the next raw bytes of a plaintext handshake message (type 22) without
-  buffering the whole `ClientHello`. Ignores dummy `ChangeCipherSpec` records
-  when $allow-ccs is `true`. Returns `null` on clean EOF.
+  buffering the whole `ClientHello`. Ignores up to 2 dummy `ChangeCipherSpec`
+  records when $allow-ccs is `true`. Returns `null` on clean EOF.
   */
   read-plaintext-handshake-chunk -> ByteArray?:
     if peer-closed_: return null
     while plaintext-hs-remaining_ == 0:
-      if not reader_.try-ensure-buffered RECORD-HEADER-SIZE:
+      if not reader_.try-ensure-buffered 1:
         return null
+      if not reader_.try-ensure-buffered RECORD-HEADER-SIZE:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated TLS record header")
       header := reader_.read-bytes RECORD-HEADER-SIZE
       record-type := header[0]
       version := BIG-ENDIAN.uint16 header 1
       length := BIG-ENDIAN.uint16 header 3
 
       if record-type == RECORD-TYPE-CHANGE-CIPHER-SPEC:
-        if not allow-ccs:
+        ccs-count_++
+        if not allow-ccs or ccs-count_ > MAX-CCS-RECORDS_:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected ChangeCipherSpec")
         if version != LEGACY-VERSION-TLS12 or length != 1:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Malformed ChangeCipherSpec")
@@ -285,7 +363,9 @@ class RecordReader:
         if length != 2 or not reader_.try-ensure-buffered 2:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Malformed alert record")
         alert-bytes := reader_.read-bytes 2
-        handle-alert_ alert-bytes[0] alert-bytes[1]
+        if handle-alert_ alert-bytes[0] alert-bytes[1]:
+          return null
+        note-control-record
         continue
 
       if record-type != RECORD-TYPE-HANDSHAKE:
@@ -310,7 +390,7 @@ class RecordReader:
 
   /**
   Reads and authenticates the next encrypted TLS 1.3 record, stripping inner
-  padding and handling TLS alerts. Returns `null` on EOF or `close_notify`.
+  padding and handling TLS alerts. Returns `null` on authenticated `close_notify`.
   */
   read-encrypted -> DecryptedRecord?:
     if peer-closed_: return null
@@ -318,15 +398,20 @@ class RecordReader:
     if not keys: throw "READ_KEYS_NOT_SET"
 
     while true:
+      if not reader_.try-ensure-buffered 1:
+        if peer-closed_ or not require-close-notify:
+          return null
+        throw io.Reader.UNEXPECTED-END-OF-READER
       if not reader_.try-ensure-buffered RECORD-HEADER-SIZE:
-        return null
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated TLS record header")
       header := reader_.read-bytes RECORD-HEADER-SIZE
       record-type := header[0]
       version := BIG-ENDIAN.uint16 header 1
       wire-len := BIG-ENDIAN.uint16 header 3
 
       if record-type == RECORD-TYPE-CHANGE-CIPHER-SPEC:
-        if not allow-ccs:
+        ccs-count_++
+        if not allow-ccs or ccs-count_ > MAX-CCS-RECORDS_:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected ChangeCipherSpec")
         if version != LEGACY-VERSION-TLS12 or wire-len != 1:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Malformed ChangeCipherSpec")
@@ -338,11 +423,14 @@ class RecordReader:
         continue
 
       if record-type == RECORD-TYPE-ALERT:
+        if not allow-plaintext-alerts:
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unencrypted alert in encrypted session")
         if wire-len != 2 or not reader_.try-ensure-buffered 2:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Malformed alert record")
         alert-bytes := reader_.read-bytes 2
-        if alert-bytes[1] == ALERT-CLOSE-NOTIFY:
-          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unencrypted close_notify")
+        // Reject unauthenticated close_notify or warning alerts during encrypted handshake.
+        if alert-bytes[0] != ALERT-LEVEL-FATAL or alert-bytes[1] == ALERT-CLOSE-NOTIFY:
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Invalid unencrypted handshake alert")
         handle-alert_ alert-bytes[0] alert-bytes[1]
         continue
 
@@ -354,6 +442,8 @@ class RecordReader:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Encrypted record shorter than tag + content type")
       if wire-len > MAX-CIPHERTEXT-SIZE:
         throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Encrypted record exceeds 2^14 + 256")
+      if local-record-size-limit_ and wire-len > local-record-size-limit_ + suite_.tag-size:
+        throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Encrypted record exceeds local record_size_limit")
 
       ciphertext-len := wire-len - suite_.tag-size
       nonce := keys.next-nonce
@@ -374,11 +464,11 @@ class RecordReader:
         if not reader_.try-ensure-buffered suite_.tag-size:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated AEAD tag")
         tag := reader_.read-bytes suite_.tag-size
-        tail := null
-        e := catch:
+        tail/ByteArray? := null
+        err := catch --unwind=(: it != "INVALID_SIGNATURE" and it != "UNKNOWN_ERROR"):
           tail = decryptor.verify tag
-        if e:
-          throw (TlsAlertException.fatal ALERT-BAD-RECORD-MAC "AEAD tag verification failed ($e)")
+        if err:
+          throw (TlsAlertException.fatal ALERT-BAD-RECORD-MAC "AEAD tag verification failed ($err)")
         if tail and tail.size > 0:
           slices.add tail
       finally:
@@ -398,12 +488,21 @@ class RecordReader:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid encrypted alert payload")
         if handle-alert_ alert-payload[0] alert-payload[1]:
           return null
+        note-control-record
         continue
 
-      if inner-type != RECORD-TYPE-HANDSHAKE and inner-type != RECORD-TYPE-APPLICATION-DATA:
-        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Invalid inner content type $inner-type")
+      if inner-type == RECORD-TYPE-HANDSHAKE:
+        if slices.is-empty:
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Empty inner handshake record")
+        return DecryptedRecord inner-type slices
 
-      return DecryptedRecord inner-type slices
+      if inner-type == RECORD-TYPE-APPLICATION-DATA:
+        if slices.is-empty:
+          note-control-record
+          continue
+        return DecryptedRecord inner-type slices
+
+      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Invalid inner content type $inner-type")
 
   /** Clears retained traffic keys. */
   close -> none:

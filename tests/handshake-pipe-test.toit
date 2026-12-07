@@ -4,7 +4,6 @@
 
 import crypto
 import crypto.ec show EcKey EcKeyPair
-import crypto.sha show Sha384
 import encoding.base64
 import expect show *
 import io
@@ -33,15 +32,6 @@ class PipeQueue_:
     closed_ = true
     signal_.raise
 
-  try-ensure-buffered n/int -> bool:
-    total := 0
-    while true:
-      total = 0
-      chunks_.do: total += (it as ByteArray).size
-      if total >= n: return true
-      if closed_: return false
-      signal_.wait: (not chunks_.is-empty) or closed_
-
   read -> ByteArray?:
     while chunks_.is-empty:
       if closed_: return null
@@ -53,6 +43,8 @@ class MemorySocket_ extends Object with io.CloseableInMixin io.CloseableOutMixin
   out-q_/PipeQueue_
   no-delay/bool := false
   closed_/bool := false
+  recorded-writes/List := []
+  record-writes/bool := false
 
   constructor .in-q_ .out-q_:
 
@@ -74,6 +66,8 @@ class MemorySocket_ extends Object with io.CloseableInMixin io.CloseableOutMixin
     if to == from: return 0
     buf := ByteArray (to - from)
     data.write-to-byte-array buf --at=0 from to
+    if record-writes:
+      recorded-writes.add buf.copy
     out-q_.push buf
     return buf.size
 
@@ -122,6 +116,26 @@ class FakeServerSocket_ implements tcp.ServerSocket:
     closed_ = true
     signal_.raise
 
+class ClientHandshakeResult_:
+  suite/CipherSuite
+  writer/RecordWriter
+  reader/RecordReader
+  key-schedule/KeySchedule
+  app-secrets/ApplicationSecrets
+  saw-certificate/bool
+  ticket/ByteArray?
+  psk/ByteArray?
+
+  constructor
+      --.suite
+      --.writer
+      --.reader
+      --.key-schedule
+      --.app-secrets
+      --.saw-certificate
+      --.ticket
+      --.psk:
+
 encode-ext id/int payload/ByteArray -> ByteArray:
   out := ByteArray (4 + payload.size)
   BIG-ENDIAN.put-uint16 out 0 id
@@ -130,24 +144,28 @@ encode-ext id/int payload/ByteArray -> ByteArray:
   return out
 
 build-test-client-hello
+    --suite/CipherSuite=TLS-AES-256-GCM-SHA384
     --session-id/ByteArray=(ByteArray 32: it)
     --cipher-suites/List=[0x1302]
     --versions/List=[0x0304]
     --groups/List=[0x0018]
     --sig-algs/List=[0x0503]
     --key-shares/List=[]
+    --include-key-share-ext/bool=true
+    --include-groups-ext/bool=true
     --alpn/List=["http/1.1"]
     --sni/string?="test.local"
     --record-size-limit/int?=null
     --psk-modes/List=[PSK-DHE-KE]
+    --include-psk-modes-ext/bool=true
     --psk-ticket/ByteArray?=null
     --psk-binder-key/ByteArray?=null
     --corrupt-binder/bool=false
-    --include-grease-padding/bool=false -> ByteArray:
+    --include-grease-padding/bool=false
+    --extra-ext-count/int=0 -> ByteArray:
   exts := io.Buffer
 
   if include-grease-padding:
-    // GREASE extension 0xaaaa.
     exts.write (encode-ext 0xaaaa #[0x00])
 
   if sni:
@@ -165,7 +183,7 @@ build-test-client-hello
     versions.do: vbuf.big-endian.write-uint16 it
     exts.write (encode-ext EXT-SUPPORTED-VERSIONS vbuf.bytes)
 
-  if not groups.is-empty:
+  if include-groups-ext and not groups.is-empty:
     gbuf := io.Buffer
     gbuf.big-endian.write-uint16 (groups.size * 2)
     groups.do: gbuf.big-endian.write-uint16 it
@@ -194,13 +212,13 @@ build-test-client-hello
     BIG-ENDIAN.put-uint16 rsl 0 record-size-limit
     exts.write (encode-ext EXT-RECORD-SIZE-LIMIT rsl)
 
-  if not psk-modes.is-empty:
+  if include-psk-modes-ext and not psk-modes.is-empty:
     pm := ByteArray (1 + psk-modes.size)
     pm[0] = psk-modes.size
     psk-modes.size.repeat: pm[1 + it] = psk-modes[it]
     exts.write (encode-ext EXT-PSK-KEY-EXCHANGE-MODES pm)
 
-  if not key-shares.is-empty:
+  if include-key-share-ext:
     ks-list := io.Buffer
     key-shares.do: | entry |
       group := entry[0] as int
@@ -215,17 +233,19 @@ build-test-client-hello
     exts.write (encode-ext EXT-KEY-SHARE ks-ext)
 
   if include-grease-padding:
-    // RFC 7685 padding extension (0x0015).
     exts.write (encode-ext 0x0015 (ByteArray 128))
+
+  extra-ext-count.repeat: | idx |
+    exts.write (encode-ext (0x7000 + idx) #[0x01])
 
   // Build pre_shared_key (must be last extension).
   psk-prefix/ByteArray? := null
+  binder-len := suite.hash-size
   if psk-ticket:
     id-list-len := 2 + psk-ticket.size + 4
     psk-buf := io.Buffer
     psk-buf.big-endian.write-uint16 EXT-PRE-SHARED-KEY
-    // ext_len = 2 (identities_len) + id_list_len + 2 (binders_len) + 1 (binder_len) + 48 (SHA384 binder)
-    psk-buf.big-endian.write-uint16 (2 + id-list-len + 2 + 1 + 48)
+    psk-buf.big-endian.write-uint16 (2 + id-list-len + 2 + 1 + binder-len)
     psk-buf.big-endian.write-uint16 id-list-len
     psk-buf.big-endian.write-uint16 psk-ticket.size
     psk-buf.write psk-ticket
@@ -233,7 +253,7 @@ build-test-client-hello
     psk-prefix = psk-buf.bytes
 
   exts-bytes := exts.bytes
-  total-exts-len := exts-bytes.size + (psk-prefix ? (psk-prefix.size + 2 + 1 + 48) : 0)
+  total-exts-len := exts-bytes.size + (psk-prefix ? (psk-prefix.size + 2 + 1 + binder-len) : 0)
 
   body-prefix := io.Buffer
   body-prefix.big-endian.write-uint16 TLS-VERSION-12
@@ -249,7 +269,7 @@ build-test-client-hello
   if psk-prefix: body-prefix.write psk-prefix
 
   prefix-bytes := body-prefix.bytes
-  total-body-len := prefix-bytes.size + (psk-prefix ? (2 + 1 + 48) : 0)
+  total-body-len := prefix-bytes.size + (psk-prefix ? (2 + 1 + binder-len) : 0)
   msg := io.Buffer
   msg.write-byte HS-CLIENT-HELLO
   msg.write-byte ((total-body-len >> 16) & 0xff)
@@ -258,7 +278,7 @@ build-test-client-hello
   msg.write prefix-bytes
 
   if psk-prefix:
-    ks := KeySchedule TLS-AES-256-GCM-SHA384
+    ks := KeySchedule suite
     ks.add-transcript msg.bytes
     binder := ks.compute-finished-verify-data --base-key=psk-binder-key --transcript-hash=ks.transcript-hash
     if corrupt-binder: binder[0] ^= 0xff
@@ -268,20 +288,36 @@ build-test-client-hello
 
   return msg.bytes
 
+/** Builds a minimal valid DER wrapper embedding $kp's real SubjectPublicKeyInfo. */
+make-spki-wrapped-cert kp/EcKeyPair -> ByteArray:
+  spki := kp.public-key.der
+  out := ByteArray (4 + spki.size)
+  out[0] = 0x30
+  out[1] = 0x81
+  out[2] = (spki.size >> 8) & 0xff
+  out[3] = spki.size & 0xff
+  out.replace 4 spki
+  return out
+
 class TestServerHarness_:
   cert-kp/EcKeyPair
   config/ServerConfig
   raw-server/FakeServerSocket_
   tls-server/ServerSocket
 
-  constructor --enable-resumption/bool=true:
+  constructor
+      --enable-resumption/bool=true
+      --cipher-suites/List=[TLS-AES-256-GCM-SHA384]
+      --handshake-timeout/Duration=(Duration --s=10):
     cert-kp = EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
-    fake-der := #[0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00]
-    pem-cert := "-----BEGIN CERTIFICATE-----\n$(base64.encode fake-der)\n-----END CERTIFICATE-----\n"
+    cert-der := make-spki-wrapped-cert cert-kp
+    pem-cert := "-----BEGIN CERTIFICATE-----\n$(base64.encode cert-der)\n-----END CERTIFICATE-----\n"
     chain := CertificateChain.from-pem --pem-chain=pem-cert --private-key=cert-kp.private-key.to-pem
     config = ServerConfig
         --certificate=chain
+        --cipher-suites=cipher-suites
         --enable-resumption=enable-resumption
+        --handshake-timeout=handshake-timeout
         --ephemeral-key-ttl=null
     raw-server = FakeServerSocket_
     tls-server = ServerSocket raw-server config
@@ -319,10 +355,8 @@ read-plaintext-server-hello reader/io.Reader -> ByteArray:
   return reader.read-bytes len
 
 parse-server-hello-extensions sh/ByteArray -> Map:
-  // 4 (hs header) + 2 (version) + 32 (random) + 1 (sid_len)
   sid-len := sh[4 + 2 + 32]
   pos := 4 + 2 + 32 + 1 + sid-len
-  // skip cipher_suite (2) + compression (1)
   pos += 3
   exts-len := BIG-ENDIAN.uint16 sh pos
   pos += 2
@@ -337,12 +371,14 @@ parse-server-hello-extensions sh/ByteArray -> Map:
 
 run-client-handshake
     client-sock/MemorySocket_
+    --suite/CipherSuite=TLS-AES-256-GCM-SHA384
+    --offered-suites/List?=null
     --use-hrr/bool=false
     --ticket/ByteArray?=null
     --ticket-psk/ByteArray?=null
     --corrupt-binder/bool=false
-    --record-size-limit/int?=null -> List:
-  suite := TLS-AES-256-GCM-SHA384
+    --record-size-limit/int?=null -> ClientHandshakeResult_:
+  suites-list := offered-suites or [suite.id]
   ks := KeySchedule suite
   rw := RecordWriter client-sock.out suite
   rr := RecordReader client-sock.in suite
@@ -358,8 +394,9 @@ run-client-handshake
     binder-key = ks.derive-binder-key early
 
   if use-hrr:
-    // Send ClientHello1 with X25519MLKEM768 (1216 B) + X25519 (32 B) + GREASE, omitting P-384 key share.
     ch1 := build-test-client-hello
+        --suite=suite
+        --cipher-suites=suites-list
         --session-id=session-id
         --groups=[0x11ec, 0x001d, GROUP-SECP384R1]
         --key-shares=[
@@ -376,11 +413,12 @@ run-client-handshake
     ks.replace-for-hello-retry-request
     ks.add-transcript hrr
 
-    // Read dummy CCS sent after HRR.
     ccs := client-sock.in.read-bytes 6
     expect-equals #[20, 3, 3, 0, 1, 1] ccs
 
     ch2 := build-test-client-hello
+        --suite=suite
+        --cipher-suites=suites-list
         --session-id=session-id
         --groups=[0x11ec, 0x001d, GROUP-SECP384R1]
         --key-shares=[[GROUP-SECP384R1, eph-point]]
@@ -390,6 +428,8 @@ run-client-handshake
     rw.write-plaintext-handshake ch2
   else:
     ch1 := build-test-client-hello
+        --suite=suite
+        --cipher-suites=suites-list
         --session-id=session-id
         --groups=[GROUP-SECP384R1]
         --key-shares=[[GROUP-SECP384R1, eph-point]]
@@ -419,7 +459,6 @@ run-client-handshake
   rr.set-read-keys (TrafficKeys.from-secret suite hs.server-traffic-secret)
   rw.set-write-keys (TrafficKeys.from-secret suite hs.client-traffic-secret)
 
-  // Read EncryptedExtensions.
   rem := #[]
   ee-res := read-hs-message rr rem
   expect-equals HS-ENCRYPTED-EXTENSIONS ee-res[0]
@@ -427,7 +466,6 @@ run-client-handshake
   rem = ee-res[2] as ByteArray
   ks.add-transcript ee-msg
 
-  // Check solicited record_size_limit echo.
   if record-size-limit:
     expect (ee-msg.size > 6)
 
@@ -454,7 +492,6 @@ run-client-handshake
       --handshake-secret=hs.handshake-secret
       --server-finished-transcript-hash=ks.transcript-hash
 
-  // Send client Finished under client handshake keys.
   if not use-hrr:
     rw.write-change-cipher-spec
   c-fin-verify := ks.compute-finished-verify-data
@@ -464,7 +501,6 @@ run-client-handshake
   ks.add-transcript c-fin
   rw.write-encrypted c-fin --content-type=RECORD-TYPE-HANDSHAKE
 
-  // Switch to application traffic keys.
   rr.allow-ccs = false
   rr.set-read-keys (TrafficKeys.from-secret suite app.server-traffic-secret)
   rw.set-write-keys (TrafficKeys.from-secret suite app.client-traffic-secret)
@@ -473,7 +509,6 @@ run-client-handshake
       --master-secret=app.master-secret
       --client-finished-transcript-hash=ks.transcript-hash
 
-  // Read NewSessionTicket emitted after Finished.
   nst-res := read-hs-message rr rem
   expect-equals HS-NEW-SESSION-TICKET nst-res[0]
   nst := nst-res[1] as ByteArray
@@ -483,16 +518,33 @@ run-client-handshake
   new-ticket := nst[13 + nonce-len + 2 .. 13 + nonce-len + 2 + tlen]
   new-psk := ks.derive-resumption-psk --resumption-master-secret=res-master --ticket-nonce=nonce
 
-  return [rw, rr, ks, app, saw-cert, new-ticket, new-psk]
+  return ClientHandshakeResult_
+      --suite=suite
+      --writer=rw
+      --reader=rr
+      --key-schedule=ks
+      --app-secrets=app
+      --saw-certificate=saw-cert
+      --ticket=new-ticket
+      --psk=new-psk
 
-test-p256-certificate-rejected:
+test-certificate-validation-p256-and-mismatch:
+  // P-256 rejected.
   p256 := EcKeyPair.generate --curve=EcKey.CURVE-SECP256R1
   err := catch:
-    CertificateChain --certificates=[#[0x30, 0x03, 0x05, 0x00]] --private-key=p256.private-key
+    CertificateChain --certificates=[make-spki-wrapped-cert p256] --private-key=p256.private-key
   expect-not-null err
   expect (err.stringify.contains "UNSUPPORTED_CERTIFICATE_CURVE")
 
-test-1rtt-key-update-and-resumption:
+  // M5: Mismatched P-384 leaf certificate and private key rejected.
+  kp-a := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
+  kp-b := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
+  mismatch-err := catch:
+    CertificateChain --certificates=[make-spki-wrapped-cert kp-a] --private-key=kp-b.private-key
+  expect-not-null mismatch-err
+  expect (mismatch-err.stringify.contains "CERTIFICATE_KEY_MISMATCH")
+
+test-1rtt-key-update-resumption-and-corking:
   harness := TestServerHarness_
   pair := MemorySocket_.pair
   client-raw := pair[0] as MemorySocket_
@@ -507,7 +559,18 @@ test-1rtt-key-update-and-resumption:
     expect-equals "ping" server-sock.in.read-string
     server-sock.out.write "pong"
     expect-equals "after-key-update" server-sock.in.read-string
-    server-sock.out.write "pong2"
+
+    // S1: no-delay=false corks multiple small header writes into 1 TLS record.
+    server-raw.recorded-writes.clear
+    server-raw.record-writes = true
+    server-sock.no-delay = false
+    ["HTTP/1.1 200 OK\r\n", "Content-Type", ": ", "text/plain", "\r\n", "\r\n", "pong2"].do:
+      server-sock.out.write it
+    expect-equals 0 server-raw.recorded-writes.size
+    server-sock.no-delay = true
+    expect-equals 1 server-raw.recorded-writes.size
+    server-raw.record-writes = false
+
     expect-equals "http/1.1" server-sock.alpn-protocol
     expect-equals "test.local" server-sock.server-name
     expect-not server-sock.session-resumed
@@ -515,43 +578,32 @@ test-1rtt-key-update-and-resumption:
     server-done.set true
 
   res := run-client-handshake client-raw --use-hrr=false --record-size-limit=2048
-  rw := res[0] as RecordWriter
-  rr := res[1] as RecordReader
-  ks := res[2] as KeySchedule
-  app := res[3] as ApplicationSecrets
-  saw-cert := res[4] as bool
-  ticket := res[5] as ByteArray
-  psk := res[6] as ByteArray
-
-  expect saw-cert
-  rw.write-encrypted "ping".to-byte-array
-  rec1 := rr.read-encrypted
+  res.writer.write-encrypted "ping".to-byte-array
+  rec1 := res.reader.read-encrypted
   expect-not-null rec1
   expect-equals "pong" rec1.read-all.to-string
 
   // Exercise client-initiated KeyUpdate with request_update=1.
-  rw.write-encrypted (build-key-update --request-update=true) --content-type=RECORD-TYPE-HANDSHAKE
-  c-secret := ks.derive-next-application-secret app.client-traffic-secret
-  rw.set-write-keys (TrafficKeys.from-secret TLS-AES-256-GCM-SHA384 c-secret)
+  res.writer.write-encrypted (build-key-update --request-update=true) --content-type=RECORD-TYPE-HANDSHAKE
+  c-secret := res.key-schedule.derive-next-application-secret res.app-secrets.client-traffic-secret
+  res.writer.set-write-keys (TrafficKeys.from-secret res.suite c-secret)
 
-  // Server replies with KeyUpdate(0) before writing "pong2".
-  ku-rec := rr.read-encrypted
+  ku-rec := res.reader.read-encrypted
   expect-not-null ku-rec
   expect-equals RECORD-TYPE-HANDSHAKE ku-rec.content-type
-  ku-bytes := ku-rec.read-all
-  expect-equals #[HS-KEY-UPDATE, 0, 0, 1, 0] ku-bytes
-  s-secret := ks.derive-next-application-secret app.server-traffic-secret
-  rr.set-read-keys (TrafficKeys.from-secret TLS-AES-256-GCM-SHA384 s-secret)
+  expect-equals #[HS-KEY-UPDATE, 0, 0, 1, 0] ku-rec.read-all
+  s-secret := res.key-schedule.derive-next-application-secret res.app-secrets.server-traffic-secret
+  res.reader.set-read-keys (TrafficKeys.from-secret res.suite s-secret)
 
-  rw.write-encrypted "after-key-update".to-byte-array
-  rec2 := rr.read-encrypted
+  res.writer.write-encrypted "after-key-update".to-byte-array
+  rec2 := res.reader.read-encrypted
   expect-not-null rec2
-  expect-equals "pong2" rec2.read-all.to-string
+  expect (rec2.read-all.to-string.ends-with "pong2")
 
-  expect-null rr.read-encrypted  // close_notify
+  expect-null res.reader.read-encrypted
   expect server-done.get
 
-  // Second connection: PSK resumption with the issued ticket!
+  // Second connection: PSK resumption with issued ticket!
   pair2 := MemorySocket_.pair
   c2 := pair2[0] as MemorySocket_
   s2 := pair2[1] as MemorySocket_
@@ -565,11 +617,12 @@ test-1rtt-key-update-and-resumption:
     ss2.close
     done2.set true
 
-  res2 := run-client-handshake c2 --ticket=ticket --ticket-psk=psk
-  expect-not (res2[4] as bool)  // Certificate message skipped!
-  (res2[0] as RecordWriter).write-encrypted "resumed-req".to-byte-array
-  r2 := (res2[1] as RecordReader).read-encrypted
+  res2 := run-client-handshake c2 --ticket=res.ticket --ticket-psk=res.psk
+  expect-not res2.saw-certificate
+  res2.writer.write-encrypted "resumed-req".to-byte-array
+  r2 := res2.reader.read-encrypted
   expect-equals "resumed-ok" r2.read-all.to-string
+  res2.writer.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
   expect done2.get
 
   // Third connection: valid ticket + tampered PSK binder MUST fail with ALERT-DECRYPT-ERROR (51).
@@ -583,14 +636,13 @@ test-1rtt-key-update-and-resumption:
     e := catch: ss3.in.read
     err3.set e
 
-  // Send tampered-binder ClientHello1.
   eph3 := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
   ks3 := KeySchedule TLS-AES-256-GCM-SHA384
-  early3 := ks3.derive-early-secret --psk=psk
+  early3 := ks3.derive-early-secret --psk=res.psk
   bk3 := ks3.derive-binder-key early3
   bad-ch := build-test-client-hello
       --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph3]]
-      --psk-ticket=ticket
+      --psk-ticket=res.ticket
       --psk-binder-key=bk3
       --corrupt-binder=true
   (RecordWriter c3.out TLS-AES-256-GCM-SHA384).write-plaintext-handshake bad-ch
@@ -615,10 +667,11 @@ test-hrr-2rtt-and-unknown-ticket-fallback:
     done.set true
 
   res := run-client-handshake c --use-hrr=true
-  expect (res[4] as bool)
-  (res[0] as RecordWriter).write-encrypted "hrr-hello".to-byte-array
-  rec := (res[1] as RecordReader).read-encrypted
+  expect res.saw-certificate
+  res.writer.write-encrypted "hrr-hello".to-byte-array
+  rec := res.reader.read-encrypted
   expect-equals "hrr-world" rec.read-all.to-string
+  res.writer.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
   expect done.get
 
   // Unknown ticket falls back cleanly to a full 1-RTT handshake.
@@ -634,10 +687,169 @@ test-hrr-2rtt-and-unknown-ticket-fallback:
     ss2.close
     done2.set true
 
-  res2 := run-client-handshake c2 --ticket=(ByteArray 64: 0xaa) --ticket-psk=(ByteArray 48: 0xbb)
-  expect (res2[4] as bool)  // Full handshake with Certificate sent!
-  (res2[0] as RecordWriter).write-encrypted "fallback-ok".to-byte-array
+  res2 := run-client-handshake c2 --ticket=(ByteArray 78: 0xaa) --ticket-psk=(ByteArray 48: 0xbb)
+  expect res2.saw-certificate
+  res2.writer.write-encrypted "fallback-ok".to-byte-array
+  res2.writer.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
   expect done2.get
+
+test-m2-multi-suite-negotiation:
+  harness := TestServerHarness_ --cipher-suites=[
+    TLS-AES-256-GCM-SHA384,
+    TLS-CHACHA20-POLY1305-SHA256,
+    TLS-AES-128-GCM-SHA256,
+  ]
+  [TLS-CHACHA20-POLY1305-SHA256, TLS-AES-128-GCM-SHA256].do: | target-suite |
+    pair := MemorySocket_.pair
+    c := pair[0] as MemorySocket_
+    s := pair[1] as MemorySocket_
+    harness.raw-server.enqueue s
+    ss := harness.tls-server.accept
+
+    done := monitor.Latch
+    task::
+      expect-equals "suite-ping" ss.in.read-string
+      expect-equals target-suite.id ss.cipher-suite.id
+      ss.out.write "suite-pong"
+      ss.close
+      done.set true
+
+    res := run-client-handshake c --suite=target-suite --offered-suites=[target-suite.id]
+    res.writer.write-encrypted "suite-ping".to-byte-array
+    rec := res.reader.read-encrypted
+    expect-equals "suite-pong" rec.read-all.to-string
+    res.writer.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+    expect done.get
+
+    // Verify PSK resumption works on secondary cipher suites too.
+    pair2 := MemorySocket_.pair
+    c2 := pair2[0] as MemorySocket_
+    s2 := pair2[1] as MemorySocket_
+    harness.raw-server.enqueue s2
+    ss2 := harness.tls-server.accept
+    done2 := monitor.Latch
+    task::
+      expect-equals "suite-resume" ss2.in.read-string
+      expect ss2.session-resumed
+      expect-equals target-suite.id ss2.cipher-suite.id
+      ss2.out.write "suite-resumed-ok"
+      ss2.close
+      done2.set true
+
+    res2 := run-client-handshake c2 --suite=target-suite --offered-suites=[target-suite.id] --ticket=res.ticket --ticket-psk=res.psk
+    expect-not res2.saw-certificate
+    res2.writer.write-encrypted "suite-resume".to-byte-array
+    rec2 := res2.reader.read-encrypted
+    expect-equals "suite-resumed-ok" rec2.read-all.to-string
+    res2.writer.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+    expect done2.get
+
+test-h1-h2-h4-m3-hardening:
+  harness := TestServerHarness_ --handshake-timeout=(Duration --ms=150)
+
+  // H4: Silent peer sending 0 bytes times out at handshake-timeout even when using .in.read.
+  pair-h4 := MemorySocket_.pair
+  harness.raw-server.enqueue (pair-h4[1] as MemorySocket_)
+  ss-h4 := harness.tls-server.accept
+  start-ms := Time.monotonic-us / 1000
+  err-h4 := catch: ss-h4.in.read
+  elapsed-ms := (Time.monotonic-us / 1000) - start-ms
+  expect-equals DEADLINE-EXCEEDED-ERROR err-h4
+  expect (elapsed-ms < 2000)
+  (pair-h4[0] as MemorySocket_).close
+
+  // H1.1: > 64 extensions in ClientHello rejected with ALERT-DECODE-ERROR.
+  pair-h1 := MemorySocket_.pair
+  harness.raw-server.enqueue (pair-h1[1] as MemorySocket_)
+  ss-h1 := harness.tls-server.accept
+  eph1 := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
+  ch-many-exts := build-test-client-hello
+      --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph1]]
+      --extra-ext-count=65
+  (RecordWriter (pair-h1[0] as MemorySocket_).out TLS-AES-256-GCM-SHA384).write-plaintext-handshake ch-many-exts
+  err-h1 := catch: ss-h1.in.read
+  expect (err-h1 is TlsAlertException)
+  expect-equals ALERT-DECODE-ERROR (err-h1 as TlsAlertException).description
+
+  // H1.2: Oversized ClientHello body (> MAX-CLIENT-HELLO-SIZE) rejected before allocation.
+  pair-h1b := MemorySocket_.pair
+  harness.raw-server.enqueue (pair-h1b[1] as MemorySocket_)
+  ss-h1b := harness.tls-server.accept
+  hdr-big := #[HS-CLIENT-HELLO, 0x00, 0x50, 0x00]  // 20,480 bytes
+  (RecordWriter (pair-h1b[0] as MemorySocket_).out TLS-AES-256-GCM-SHA384).write-plaintext-handshake hdr-big
+  err-h1b := catch: ss-h1b.in.read
+  expect (err-h1b is TlsAlertException)
+  expect-equals ALERT-DECODE-ERROR (err-h1b as TlsAlertException).description
+
+  // M3.1: Missing key_share extension -> ALERT-MISSING-EXTENSION (109).
+  pair-m3a := MemorySocket_.pair
+  harness.raw-server.enqueue (pair-m3a[1] as MemorySocket_)
+  ss-m3a := harness.tls-server.accept
+  ch-no-ks := build-test-client-hello --include-key-share-ext=false
+  (RecordWriter (pair-m3a[0] as MemorySocket_).out TLS-AES-256-GCM-SHA384).write-plaintext-handshake ch-no-ks
+  err-m3a := catch: ss-m3a.in.read
+  expect (err-m3a is TlsAlertException)
+  expect-equals ALERT-MISSING-EXTENSION (err-m3a as TlsAlertException).description
+
+  // M3.2: pre_shared_key without psk_key_exchange_modes -> ALERT-MISSING-EXTENSION (109).
+  pair-m3b := MemorySocket_.pair
+  harness.raw-server.enqueue (pair-m3b[1] as MemorySocket_)
+  ss-m3b := harness.tls-server.accept
+  ch-psk-no-modes := build-test-client-hello
+      --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph1]]
+      --include-psk-modes-ext=false
+      --psk-ticket=(ByteArray 78: 0x11)
+      --psk-binder-key=(ByteArray 48: 0x22)
+  (RecordWriter (pair-m3b[0] as MemorySocket_).out TLS-AES-256-GCM-SHA384).write-plaintext-handshake ch-psk-no-modes
+  err-m3b := catch: ss-m3b.in.read
+  expect (err-m3b is TlsAlertException)
+  expect-equals ALERT-MISSING-EXTENSION (err-m3b as TlsAlertException).description
+
+  // M3.3: Invalid SNI hostname syntax rejected with ALERT-ILLEGAL-PARAMETER (47).
+  pair-m3c := MemorySocket_.pair
+  harness.raw-server.enqueue (pair-m3c[1] as MemorySocket_)
+  ss-m3c := harness.tls-server.accept
+  ch-bad-sni := build-test-client-hello
+      --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph1]]
+      --sni="bad host!"
+  (RecordWriter (pair-m3c[0] as MemorySocket_).out TLS-AES-256-GCM-SHA384).write-plaintext-handshake ch-bad-sni
+  err-m3c := catch: ss-m3c.in.read
+  expect (err-m3c is TlsAlertException)
+  expect-equals ALERT-ILLEGAL-PARAMETER (err-m3c as TlsAlertException).description
+
+  // H2: Post-handshake key-change boundary violation & interleaved app_data mid-fragment.
+  pair-h2 := MemorySocket_.pair
+  c-h2 := pair-h2[0] as MemorySocket_
+  s-h2 := pair-h2[1] as MemorySocket_
+  harness.raw-server.enqueue s-h2
+  ss-h2 := harness.tls-server.accept
+  err-h2 := monitor.Latch
+  task::
+    e := catch: ss-h2.in.read
+    err-h2.set e
+  res-h2 := run-client-handshake c-h2
+  // Send a 2-byte fragment of KeyUpdate followed by ApplicationData (violates RFC 8446 §5.1).
+  res-h2.writer.write-encrypted #[HS-KEY-UPDATE, 0] --content-type=RECORD-TYPE-HANDSHAKE
+  res-h2.writer.write-encrypted "data".to-byte-array --content-type=RECORD-TYPE-APPLICATION-DATA
+  caught-h2 := err-h2.get
+  expect (caught-h2 is TlsAlertException)
+  expect-equals ALERT-UNEXPECTED-MESSAGE (caught-h2 as TlsAlertException).description
+
+  // H2.2: Trailing handshake byte after KeyUpdate inside same record rejected.
+  pair-h2b := MemorySocket_.pair
+  c-h2b := pair-h2b[0] as MemorySocket_
+  s-h2b := pair-h2b[1] as MemorySocket_
+  harness.raw-server.enqueue s-h2b
+  ss-h2b := harness.tls-server.accept
+  err-h2b := monitor.Latch
+  task::
+    e := catch: ss-h2b.in.read
+    err-h2b.set e
+  res-h2b := run-client-handshake c-h2b
+  res-h2b.writer.write-encrypted #[HS-KEY-UPDATE, 0, 0, 1, 0, HS-KEY-UPDATE] --content-type=RECORD-TYPE-HANDSHAKE
+  caught-h2b := err-h2b.get
+  expect (caught-h2b is TlsAlertException)
+  expect-equals ALERT-UNEXPECTED-MESSAGE (caught-h2b as TlsAlertException).description
 
 test-negative-alerts-and-empty-eof:
   harness := TestServerHarness_
@@ -688,8 +900,10 @@ test-negative-alerts-and-empty-eof:
   expect-equals ALERT-NO-APPLICATION-PROTOCOL (err3 as TlsAlertException).description
 
 main:
-  test-p256-certificate-rejected
-  test-1rtt-key-update-and-resumption
+  test-certificate-validation-p256-and-mismatch
+  test-1rtt-key-update-resumption-and-corking
   test-hrr-2rtt-and-unknown-ticket-fallback
+  test-m2-multi-suite-negotiation
+  test-h1-h2-h4-m3-hardening
   test-negative-alerts-and-empty-eof
-  print "handshake_pipe_test: ALL PASSED"
+  print "handshake-pipe-test: ALL PASSED"

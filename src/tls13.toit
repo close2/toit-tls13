@@ -24,6 +24,7 @@ import .certificate show
     SIGNATURE-ECDSA-SECP384R1-SHA384
     SIGNATURE-ECDSA-SECP521R1-SHA512
 import .cipher-suite show
+    AeadContext
     CipherSuite
     TLS-AES-128-GCM-SHA256
     TLS-AES-256-GCM-SHA384

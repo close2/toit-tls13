@@ -143,9 +143,15 @@ test-sha384-schedule-and-key-update:
   mac.add msg-hash
   expect-equals mac.get verify-data
 
+  // Verify KeySchedule.from-hasher produces identical transcript hash.
+  h := sha.Sha384
+  h.add "prefix"
+  ks-seeded := KeySchedule.from-hasher TLS-AES-256-GCM-SHA384 h
+  expect-equals (sha.sha384 "prefix") ks-seeded.transcript-hash
+
 main:
   test-constant-time-equals
   test-rfc8448-section3-1rtt
   test-hrr-transcript-replacement
   test-sha384-schedule-and-key-update
-  print "key_schedule_test: ALL PASSED"
+  print "key-schedule-test: ALL PASSED"

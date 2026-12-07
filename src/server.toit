@@ -4,6 +4,7 @@
 
 import crypto
 import crypto.ec show EcKey EcKeyPair
+import io
 import io show BIG-ENDIAN
 import monitor
 import net
@@ -25,6 +26,8 @@ Configuration for a TLS 1.3 $ServerSocket.
 class ServerConfig:
   /** Default outgoing and incoming `record_size_limit` when client offers RFC 8449. */
   static DEFAULT-RECORD-SIZE-LIMIT ::= 2048
+  /** Maximum RFC 8446 Section 4.6.1 `NewSessionTicket` lifetime (7 days). */
+  static MAX-TICKET-LIFETIME-S ::= 604_800
 
   /** Server certificate chain and matching P-384/P-521 private key. */
   certificate/CertificateChain
@@ -36,7 +39,7 @@ class ServerConfig:
   handshake-timeout/Duration
   /** Whether to issue and accept stateless `NewSessionTicket` PSK resumption. */
   enable-resumption/bool
-  /** Lifetime advertised and enforced for issued session tickets. */
+  /** Lifetime advertised and enforced for issued session tickets (<= 7 days). */
   ticket-lifetime/Duration
   /** Maximum inner plaintext size advertised via `record_size_limit` when solicited. */
   record-size-limit/int
@@ -44,11 +47,14 @@ class ServerConfig:
   ephemeral-key-ttl/Duration?
   /** Maximum number of concurrent P-384 asymmetric handshakes (bounds transient C scratch heap). */
   max-concurrent-handshakes/int
+  /** Whether $RecordReader rejects unauthenticated TCP `FIN` without `close_notify`. */
+  require-close-notify/bool
 
   handshake-semaphore_/monitor.Semaphore
+  eph-mutex_/monitor.Mutex := monitor.Mutex
   ticket-sealer_/TicketSealer
   cached-eph-key_/EcKeyPair? := null
-  cached-eph-expires-ms_/int := 0
+  cached-eph-expires-us_/int := 0
 
   constructor
       --.certificate
@@ -60,6 +66,7 @@ class ServerConfig:
       --.record-size-limit=DEFAULT-RECORD-SIZE-LIMIT
       --.ephemeral-key-ttl=null
       --.max-concurrent-handshakes=1
+      --.require-close-notify=true
       --ticket-key/ByteArray?=null:
     if cipher-suites.is-empty:
       throw "INVALID_ARGUMENT: cipher-suites must not be empty"
@@ -67,21 +74,30 @@ class ServerConfig:
       throw "INVALID_ARGUMENT: max-concurrent-handshakes must be >= 1"
     if record-size-limit < 64 or record-size-limit > MAX-PLAINTEXT-SIZE + 1:
       throw "INVALID_ARGUMENT: record-size-limit out of range"
+    if ticket-lifetime.in-s <= 0 or ticket-lifetime.in-s > MAX-TICKET-LIFETIME-S:
+      throw "INVALID_ARGUMENT: ticket-lifetime must be between 1s and 7 days"
     handshake-semaphore_ = monitor.Semaphore --count=max-concurrent-handshakes
     ticket-sealer_ = TicketSealer ticket-key
 
+  /** Whether ephemeral `secp384r1` keys are cached across connections. */
+  is-ephemeral-cached -> bool:
+    return ephemeral-key-ttl != null
+
   /**
-  Returns an ephemeral `secp384r1` key pair (must be called under $handshake-semaphore_).
+  Returns an ephemeral `secp384r1` key pair (safe across concurrent tasks).
   */
   acquire-ephemeral-key-pair -> EcKeyPair:
     if ephemeral-key-ttl:
-      now := Time.now.ms-since-epoch
-      if cached-eph-key_ and now < cached-eph-expires-ms_:
-        return cached-eph-key_
-      kp := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
-      cached-eph-key_ = kp
-      cached-eph-expires-ms_ = now + ephemeral-key-ttl.in-ms
-      return kp
+      eph-mutex_.do:
+        now-us := Time.monotonic-us
+        if cached-eph-key_ and now-us < cached-eph-expires-us_:
+          return cached-eph-key_
+        if cached-eph-key_:
+          cached-eph-key_.private-key.der.fill 0
+        kp := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
+        cached-eph-key_ = kp
+        cached-eph-expires-us_ = now-us + ephemeral-key-ttl.in-us
+        return kp
     return EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
 
   /** Opens a sealed ticket for tests or inspection; returns `null` if invalid/expired. */
@@ -97,6 +113,7 @@ each connection performs its handshake when first read or written.
 class ServerSocket implements tcp.ServerSocket:
   tcp-server-socket_/tcp.ServerSocket
   config_/ServerConfig
+  closed_/bool := false
 
   constructor .tcp-server-socket_ .config_:
 
@@ -104,33 +121,91 @@ class ServerSocket implements tcp.ServerSocket:
     return tcp-server-socket_.local-address
 
   accept -> Socket?:
-    raw := tcp-server-socket_.accept
-    if not raw: return null
-    return Socket.with-handshake raw (:: | sock | ServerHandshake_.perform sock config_)
+    if closed_: return null
+    raw/tcp.Socket? := null
+    catch --unwind=(: not closed_):
+      raw = tcp-server-socket_.accept
+    if not raw or closed_: return null
+    return Socket.with-handshake raw (:: | sock allow-empty-eof |
+      ServerHandshake_.perform sock config_ --allow-empty-eof=allow-empty-eof
+    )
 
   close -> none:
+    if closed_: return
+    closed_ = true
     tcp-server-socket_.close
 
+class TranscriptCollector_:
+  hashers_/Map := {:}  // hash-size -> crypto.Checksum
+
+  constructor suites/List:
+    suites.do: | item |
+      suite := item as CipherSuite
+      if not hashers_.contains suite.hash-size:
+        hashers_[suite.hash-size] = suite.new-hasher
+
+  add data/ByteArray from/int to/int -> none:
+    hashers_.do: | _ hasher |
+      hasher.add data from to
+
+  snapshot-all -> Map:
+    out := {:}
+    hashers_.do: | size hasher |
+      out[size] = hasher.clone.get
+    return out
+
+  take-hasher hash-size/int -> any:
+    return hashers_[hash-size]
+
 class ServerHandshake_:
-  static perform raw-socket/tcp.Socket config/ServerConfig -> HandshakeSession?:
-    suite := config.cipher-suites.first as CipherSuite
-    record-reader := RecordReader raw-socket.in suite
-    record-writer := RecordWriter raw-socket.out suite
-    key-schedule := KeySchedule suite
+  static perform
+      raw-socket/tcp.Socket
+      config/ServerConfig
+      --allow-empty-eof/bool=false -> HandshakeSession?:
+    fallback-suite := config.cipher-suites.first as CipherSuite
+    record-reader := RecordReader raw-socket.in fallback-suite --require-close-notify=config.require-close-notify
+    record-writer := RecordWriter raw-socket.out fallback-suite
+    key-schedule/KeySchedule? := null
+
+    shared-secret/ByteArray? := null
+    early-secret/ByteArray? := null
+    hs-secrets/HandshakeSecrets? := null
+    app-secrets/ApplicationSecrets? := null
+    resumed-psk/ByteArray? := null
+    res-master/ByteArray? := null
+    res-psk/ByteArray? := null
+    single-use-eph/EcKeyPair? := null
 
     try:
       return with-timeout config.handshake-timeout:
         if not raw-socket.in.try-ensure-buffered 1:
-          return null
+          if allow-empty-eof: return null
+          throw io.Reader.UNEXPECTED-END-OF-READER
 
-        stream := HandshakeStreamReader (:: record-reader.read-plaintext-handshake-chunk) --key-schedule=key-schedule
-        ch1 := parse-client-hello stream key-schedule
-        if stream.has-unread-in-chunk or record-reader.has-buffered-plaintext-handshake:
+        collector := TranscriptCollector_ config.cipher-suites
+        criteria := ClientHelloCriteria
+            --configured-suites=config.cipher-suites
+            --configured-alpn=config.alpn-protocols
+            --expected-sig-scheme=config.certificate.signature-scheme
+            --min-ticket-size=TicketSealer.min-ticket-size
+            --max-ticket-size=TicketSealer.max-ticket-size
+            --snapshot-truncation-hashes=(:: collector.snapshot-all)
+
+        hs-reader := HandshakeReader
+            (:: record-reader.read-plaintext-handshake-chunk)
+            --transcript-sink=(:: | b from to | collector.add b from to)
+
+        ch1 := parse-client-hello hs-reader criteria
+        if hs-reader.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing data after ClientHello")
 
-        validate-client-hello-common_ ch1 suite
-
+        validate-client-hello-common_ ch1
         selected-alpn := negotiate-alpn_ ch1 config.alpn-protocols
+        suite := ch1.matched-suite
+        key-schedule = KeySchedule.from-hasher suite (collector.take-hasher suite.hash-size)
+        if suite.id != fallback-suite.id:
+          record-reader = RecordReader raw-socket.in suite --require-close-notify=config.require-close-notify
+          record-writer = RecordWriter raw-socket.out suite
 
         did-hrr := false
         ch := ch1
@@ -145,52 +220,75 @@ class ServerHandshake_:
           record-writer.write-change-cipher-spec
           record-reader.allow-ccs = true
 
-          stream2 := HandshakeStreamReader (:: record-reader.read-plaintext-handshake-chunk) --key-schedule=key-schedule
-          ch2 := parse-client-hello stream2 key-schedule
-          if stream2.has-unread-in-chunk or record-reader.has-buffered-plaintext-handshake:
+          ks-ref := key-schedule
+          criteria2 := ClientHelloCriteria
+              --configured-suites=[suite]
+              --configured-alpn=config.alpn-protocols
+              --expected-sig-scheme=config.certificate.signature-scheme
+              --min-ticket-size=TicketSealer.min-ticket-size
+              --max-ticket-size=TicketSealer.max-ticket-size
+              --snapshot-truncation-hashes=(:: {suite.hash-size: ks-ref.transcript-hash})
+
+          hs-reader2 := HandshakeReader
+              (:: record-reader.read-plaintext-handshake-chunk)
+              --transcript-sink=(:: | b from to | ks-ref.add-transcript b from to)
+
+          ch2 := parse-client-hello hs-reader2 criteria2
+          if hs-reader2.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
             throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing data after ClientHello2")
 
-          validate-client-hello-common_ ch2 suite
+          validate-client-hello-common_ ch2
           if ch2.legacy-session-id != ch1.legacy-session-id:
             throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "ClientHello2 session ID mismatch")
-          if ch2.p384-key-share == null:
-            throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Missing secp384r1 key_share after HelloRetryRequest")
+          if ch2.cipher-suites-digest != ch1.cipher-suites-digest or ch2.matched-suite.id != suite.id:
+            throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "ClientHello2 cipher_suites mismatch")
+          if ch2.has-alpn-ext != ch1.has-alpn-ext or ch2.alpn-digest != ch1.alpn-digest:
+            throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "ClientHello2 ALPN mismatch")
+          if ch2.p384-key-share == null or ch2.key-share-count != 1:
+            throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "ClientHello2 must contain only the requested secp384r1 key_share")
           ch = ch2
         else:
           record-reader.allow-ccs = true
 
         // Check stateless PSK resumption (psk_dhe_ke only).
-        resumed-psk/ByteArray? := null
         selected-psk-index/int? := null
-        if config.enable-resumption and (ch.psk-modes.contains PSK-DHE-KE) and not ch.psk-identities.is-empty:
-          for i := 0; i < ch.psk-identities.size; i++:
-            offered := ch.psk-identities[i] as PskOfferedIdentity
-            opened := config.ticket-sealer_.open offered.identity --max-lifetime=config.ticket-lifetime
-            if opened and opened.cipher-suite-id == suite.id and opened.resumption-psk.size == suite.hash-size:
-              early := key-schedule.derive-early-secret --psk=opened.resumption-psk
-              binder-key := key-schedule.derive-binder-key early
-              expected-binder := key-schedule.compute-finished-verify-data
-                  --base-key=binder-key
-                  --transcript-hash=ch.truncated-transcript-hash
-              offered-binder := ch.psk-binders[i] as ByteArray
-              if not constant-time-equals expected-binder offered-binder:
-                throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "Invalid PSK binder")
-              resumed-psk = opened.resumption-psk
-              selected-psk-index = i
-              break
+        if config.enable-resumption and ch.supports-psk-dhe-ke and not ch.psk-candidates.is-empty:
+          trunc-hash := ch.truncated-hashes.get suite.hash-size
+          if trunc-hash:
+            ch.psk-candidates.do: | item |
+              cand := item as PskCandidate
+              if selected-psk-index == null:
+                opened := config.ticket-sealer_.open cand.identity --max-lifetime=config.ticket-lifetime
+                if opened and opened.cipher-suite-id == suite.id and opened.resumption-psk.size == suite.hash-size:
+                  early := key-schedule.derive-early-secret --psk=opened.resumption-psk
+                  binder-key := key-schedule.derive-binder-key early
+                  expected-binder := key-schedule.compute-finished-verify-data
+                      --base-key=binder-key
+                      --transcript-hash=(trunc-hash as ByteArray)
+                  binder-key.fill 0
+                  early.fill 0
+                  if not constant-time-equals expected-binder cand.binder:
+                    opened.resumption-psk.fill 0
+                    throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "Invalid PSK binder")
+                  resumed-psk = opened.resumption-psk
+                  selected-psk-index = cand.index
+                else if opened:
+                  opened.resumption-psk.fill 0
 
         is-resumed := resumed-psk != null
         if not is-resumed:
-          if not ch.signature-algorithms.contains config.certificate.signature-scheme:
+          if not ch.has-signature-algorithms-ext:
+            throw (TlsAlertException.fatal ALERT-MISSING-EXTENSION "Missing signature_algorithms extension")
+          if not ch.supports-cert-sig-scheme:
             throw (TlsAlertException.fatal ALERT-HANDSHAKE-FAILURE "Client does not support server signature scheme")
-
-        hs-secrets/HandshakeSecrets? := null
 
         // Serialize asymmetric P-384 operations to bound transient mbedTLS C heap.
         config.handshake-semaphore_.down
         try:
           eph := config.acquire-ephemeral-key-pair
-          shared-secret := compute-p384-shared-secret eph.private-key ch.p384-key-share
+          if not config.is-ephemeral-cached:
+            single-use-eph = eph
+          shared-secret = compute-p384-shared-secret eph.private-key ch.p384-key-share
           server-point := encode-p384-key-share eph
 
           sh := build-server-hello
@@ -204,7 +302,7 @@ class ServerHandshake_:
           if not did-hrr:
             record-writer.write-change-cipher-spec
 
-          early-secret := key-schedule.derive-early-secret --psk=resumed-psk
+          early-secret = key-schedule.derive-early-secret --psk=resumed-psk
           hs-secrets = key-schedule.derive-handshake-secrets
               --early-secret=early-secret
               --shared-secret=shared-secret
@@ -212,6 +310,7 @@ class ServerHandshake_:
 
           record-writer.set-write-keys (TrafficKeys.from-secret suite hs-secrets.server-traffic-secret)
           record-reader.set-read-keys (TrafficKeys.from-secret suite hs-secrets.client-traffic-secret)
+          record-reader.allow-plaintext-alerts = true
 
           rsl-for-ee/int? := null
           if ch.record-size-limit:
@@ -224,7 +323,7 @@ class ServerHandshake_:
               --record-size-limit=rsl-for-ee
               --echo-empty-sni=(ch.server-name != null)
           key-schedule.add-transcript ee
-          record-writer.write-encrypted ee --content-type=RECORD-TYPE-HANDSHAKE
+          record-writer.write-handshake-flight ee
 
           if not is-resumed:
             write-certificate-message
@@ -237,7 +336,7 @@ class ServerHandshake_:
                 --signature-scheme=config.certificate.signature-scheme
                 --signature=sig
             key-schedule.add-transcript cv
-            record-writer.write-encrypted cv --content-type=RECORD-TYPE-HANDSHAKE
+            record-writer.write-handshake-flight cv
         finally:
           critical-do --no-respect-deadline:
             config.handshake-semaphore_.up
@@ -247,9 +346,10 @@ class ServerHandshake_:
             --transcript-hash=key-schedule.transcript-hash
         s-fin := build-finished server-verify
         key-schedule.add-transcript s-fin
-        record-writer.write-encrypted s-fin --content-type=RECORD-TYPE-HANDSHAKE
+        record-writer.write-handshake-flight s-fin
+        record-writer.flush-handshake-flight
 
-        app-secrets := key-schedule.derive-application-secrets
+        app-secrets = key-schedule.derive-application-secrets
             --handshake-secret=hs-secrets.handshake-secret
             --server-finished-transcript-hash=key-schedule.transcript-hash
 
@@ -280,20 +380,22 @@ class ServerHandshake_:
 
         key-schedule.add-transcript client-fin-bytes
         record-reader.allow-ccs = false
+        record-reader.allow-plaintext-alerts = false
         record-reader.set-read-keys (TrafficKeys.from-secret suite app-secrets.client-traffic-secret)
 
         // Issue one stateless NewSessionTicket if client supports psk_dhe_ke.
-        if config.enable-resumption and (ch.psk-modes.contains PSK-DHE-KE):
-          res-master := key-schedule.derive-resumption-master-secret
+        if config.enable-resumption and ch.supports-psk-dhe-ke:
+          res-master = key-schedule.derive-resumption-master-secret
               --master-secret=app-secrets.master-secret
               --client-finished-transcript-hash=key-schedule.transcript-hash
           ticket-nonce := crypto.random --size=8
-          res-psk := key-schedule.derive-resumption-psk
+          res-psk = key-schedule.derive-resumption-psk
               --resumption-master-secret=res-master
               --ticket-nonce=ticket-nonce
           opaque-ticket := config.ticket-sealer_.seal
               --cipher-suite-id=suite.id
               --resumption-psk=res-psk
+              --rotation-interval=config.ticket-lifetime
           age-add := BIG-ENDIAN.uint32 (crypto.random --size=4) 0
           nst := build-new-session-ticket
               --lifetime-seconds=config.ticket-lifetime.in-s
@@ -313,6 +415,14 @@ class ServerHandshake_:
             --server-name=ch.server-name
             --session-resumed=is-resumed
     finally: | is-exception exception |
+      if single-use-eph: single-use-eph.private-key.der.fill 0
+      if shared-secret: shared-secret.fill 0
+      if early-secret: early-secret.fill 0
+      if hs-secrets: hs-secrets.clear
+      if app-secrets: app-secrets.master-secret.fill 0
+      if resumed-psk: resumed-psk.fill 0
+      if res-master: res-master.fill 0
+      if res-psk: res-psk.fill 0
       if is-exception:
         if exception is TlsAlertException:
           alert := exception as TlsAlertException
@@ -323,18 +433,23 @@ class ServerHandshake_:
         record-writer.close
         record-reader.close
 
-  static validate-client-hello-common_ ch/ParsedClientHello suite/CipherSuite -> none:
-    if not ch.supported-versions.contains TLS-VERSION-13:
+  static validate-client-hello-common_ ch/ParsedClientHello -> none:
+    if not ch.has-supported-versions-ext or not ch.supports-tls13:
       throw (TlsAlertException.fatal ALERT-PROTOCOL-VERSION "TLS 1.3 required")
-    if not ch.cipher-suites.contains suite.id:
-      throw (TlsAlertException.fatal ALERT-HANDSHAKE-FAILURE "Required cipher suite $suite.name not offered")
-    if not ch.supported-groups.contains GROUP-SECP384R1:
+    if not ch.has-supported-groups-ext:
+      throw (TlsAlertException.fatal ALERT-MISSING-EXTENSION "Missing supported_groups extension")
+    if not ch.has-key-share-ext:
+      throw (TlsAlertException.fatal ALERT-MISSING-EXTENSION "Missing key_share extension")
+    if ch.has-psk-ext and not ch.has-psk-modes-ext:
+      throw (TlsAlertException.fatal ALERT-MISSING-EXTENSION "pre_shared_key requires psk_key_exchange_modes")
+    if ch.matched-suite == null:
+      throw (TlsAlertException.fatal ALERT-HANDSHAKE-FAILURE "No mutually supported cipher suite")
+    if not ch.supports-p384-group:
       throw (TlsAlertException.fatal ALERT-HANDSHAKE-FAILURE "secp384r1 not offered in supported_groups")
 
   static negotiate-alpn_ ch/ParsedClientHello server-protocols/List -> string?:
-    if ch.alpn-protocols.is-empty or server-protocols.is-empty:
+    if not ch.has-alpn-ext or server-protocols.is-empty:
       return null
-    server-protocols.do: | proto |
-      if ch.alpn-protocols.contains proto:
-        return proto as string
+    if ch.matched-alpn:
+      return ch.matched-alpn
     throw (TlsAlertException.fatal ALERT-NO-APPLICATION-PROTOCOL "No matching ALPN protocol")
