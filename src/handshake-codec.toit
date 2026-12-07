@@ -10,6 +10,8 @@ import .alert
 import .cipher-suite
 import .key-schedule
 import .record
+import .rsa-pss show verify-rsa-pss
+import .x509 show MAX-CERT-CHAIN-LENGTH
 
 /** TLS 1.3 handshake message types (RFC 8446 Section 4). */
 HS-CLIENT-HELLO ::= 1
@@ -17,6 +19,7 @@ HS-SERVER-HELLO ::= 2
 HS-NEW-SESSION-TICKET ::= 4
 HS-ENCRYPTED-EXTENSIONS ::= 8
 HS-CERTIFICATE ::= 11
+HS-CERTIFICATE-REQUEST ::= 13
 HS-CERTIFICATE-VERIFY ::= 15
 HS-FINISHED ::= 20
 HS-KEY-UPDATE ::= 24
@@ -25,8 +28,18 @@ HS-KEY-UPDATE ::= 24
 TLS-VERSION-12 ::= 0x0303
 TLS-VERSION-13 ::= 0x0304
 
-/** TLS NamedGroup `secp384r1` (`0x0018`). */
+/** TLS NamedGroup identifiers. */
+GROUP-SECP256R1 ::= 0x0017
 GROUP-SECP384R1 ::= 0x0018
+GROUP-SECP521R1 ::= 0x0019
+
+/** Client-supported TLS 1.3 SignatureScheme identifiers (also used in server configs). */
+SIGNATURE-ECDSA-SECP256R1-SHA256 ::= 0x0403
+SIGNATURE-RSA-PSS-RSAE-SHA256 ::= 0x0804
+SIGNATURE-RSA-PSS-RSAE-SHA384 ::= 0x0805
+SIGNATURE-RSA-PSS-RSAE-SHA512 ::= 0x0806
+SIGNATURE-ECDSA-P384-SHA384_ ::= 0x0503
+SIGNATURE-ECDSA-P521-SHA512_ ::= 0x0603
 
 /** PSK key exchange modes (RFC 8446 Section 4.2.9). */
 PSK-KE ::= 0
@@ -40,10 +53,12 @@ EXT-ALPN ::= 0x0010
 EXT-RECORD-SIZE-LIMIT ::= 0x001c
 EXT-PRE-SHARED-KEY ::= 0x0029
 EXT-SUPPORTED-VERSIONS ::= 0x002b
+EXT-COOKIE ::= 0x002c
 EXT-PSK-KEY-EXCHANGE-MODES ::= 0x002d
+EXT-SIGNATURE-ALGORITHMS-CERT ::= 0x0032
 EXT-KEY-SHARE ::= 0x0033
 
-/** Hard bounds on untrusted `ClientHello` parsing to protect embedded RAM. */
+/** Hard bounds on untrusted handshake messages. */
 MAX-CLIENT-HELLO-SIZE ::= 16384
 MAX-CLIENT-HELLO-EXTENSIONS ::= 64
 MAX-CIPHER-SUITES-BYTES ::= 1024
@@ -51,6 +66,72 @@ MAX-KEY-SHARES ::= 32
 MAX-SNI-HOST-LEN ::= 255
 MAX-ALPN-PROTO-LEN ::= 255
 MAX-RETAINED-PSK-CANDIDATES ::= 2
+MAX-NEW-SESSION-TICKET-SIZE ::= 8192
+MAX-SERVER-HELLO-SIZE ::= 8192
+MAX-ENCRYPTED-EXTENSIONS-SIZE ::= 4096
+MAX-CERTIFICATE-REQUEST-SIZE ::= 4096
+MAX-CERTIFICATE-VERIFY-SIZE ::= 2048
+
+/** RFC 8446 Section 4.1.3 TLS 1.2 / TLS 1.1 downgrade random sentinels. */
+TLS12-DOWNGRADE-SENTINEL_ ::= #[0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
+TLS11-DOWNGRADE-SENTINEL_ ::= #[0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00]
+
+/** SubjectPublicKeyInfo DER headers for uncompressed NIST EC key_share points. */
+SPKI-P256-PREFIX ::= #[
+  0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86,
+  0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+  0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
+  0x42, 0x00,
+]
+SPKI-P521-PREFIX ::= #[
+  0x30, 0x81, 0x9b, 0x30, 0x10, 0x06, 0x07, 0x2a,
+  0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05,
+  0x2b, 0x81, 0x04, 0x00, 0x23, 0x03, 0x81, 0x86,
+  0x00,
+]
+
+ecdh-group-spec_ group-id/int -> List?:
+  if group-id == GROUP-SECP256R1: return [EcKey.CURVE-SECP256R1, 65, SPKI-P256-PREFIX]
+  if group-id == GROUP-SECP384R1: return [EcKey.CURVE-SECP384R1, 97, SPKI-P384-PREFIX]
+  if group-id == GROUP-SECP521R1: return [EcKey.CURVE-SECP521R1, 133, SPKI-P521-PREFIX]
+  return null
+
+/** Generates an ephemeral ECDHE key pair for supported $group-id (`0x0017`/`0x0018`/`0x0019`). */
+generate-ecdh-key-pair group-id/int -> EcKeyPair:
+  spec := ecdh-group-spec_ group-id
+  if not spec: throw "UNSUPPORTED_GROUP: $group-id"
+  return EcKeyPair.generate --curve=(spec[0] as string)
+
+/** Exports the uncompressed point (`0x04 || X || Y`) for $group-id from $key-pair. */
+encode-ecdh-key-share group-id/int key-pair/EcKeyPair -> ByteArray:
+  spec := ecdh-group-spec_ group-id
+  if not spec: throw "UNSUPPORTED_GROUP: $group-id"
+  point-size := spec[1] as int
+  prefix-size := (spec[2] as ByteArray).size
+  der := key-pair.public-key.der
+  if der.size != prefix-size + point-size:
+    throw "INTERNAL_ERROR: unexpected SPKI DER length $der.size for group $group-id"
+  return der[prefix-size..]
+
+/** Validates a peer's key_exchange point for $group-id and computes the ECDHE shared secret. */
+compute-ecdh-shared-secret group-id/int local-private-key/EcKey peer-key-exchange/ByteArray -> ByteArray:
+  spec := ecdh-group-spec_ group-id
+  if not spec:
+    throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Unsupported ECDHE group $group-id")
+  point-size := spec[1] as int
+  prefix := spec[2] as ByteArray
+  if peer-key-exchange.size != point-size or peer-key-exchange[0] != 0x04:
+    throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid key_share point for group $group-id")
+  spki := ByteArray (prefix.size + point-size)
+  spki.replace 0 prefix
+  spki.replace prefix.size peer-key-exchange
+  shared/ByteArray? := null
+  err := catch --unwind=(: it == "ALLOCATION_FAILED"):
+    peer-pub := EcKey.parse-public spki
+    shared = local-private-key.compute-shared-secret peer-pub
+  if err or not shared:
+    throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid peer public key for group $group-id")
+  return shared
 
 /** Special `HelloRetryRequest.random` constant (RFC 8446 Section 4.1.3). */
 HRR-RANDOM ::= #[
@@ -81,18 +162,7 @@ encode-p384-key-share key-pair/EcKeyPair -> ByteArray:
 Validates a peer's 97-byte `secp384r1` key share and computes the 48-byte ECDHE shared secret.
 */
 compute-p384-shared-secret local-private-key/EcKey peer-key-exchange/ByteArray -> ByteArray:
-  if peer-key-exchange.size != P384-POINT-SIZE or peer-key-exchange[0] != 0x04:
-    throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid secp384r1 key_share point")
-  spki := ByteArray (SPKI-P384-PREFIX.size + P384-POINT-SIZE)
-  spki.replace 0 SPKI-P384-PREFIX
-  spki.replace SPKI-P384-PREFIX.size peer-key-exchange
-  shared/ByteArray? := null
-  err := catch --unwind=(: it == "ALLOCATION_FAILED"):
-    peer-pub := EcKey.parse-public spki
-    shared = local-private-key.compute-shared-secret peer-pub
-  if err or not shared:
-    throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid secp384r1 peer public key")
-  return shared
+  return compute-ecdh-shared-secret GROUP-SECP384R1 local-private-key peer-key-exchange
 
 /** PSK candidate retained from `ClientHello.pre_shared_key`. */
 class PskCandidate:
@@ -681,3 +751,456 @@ build-finished verify-data/ByteArray -> ByteArray:
 /** Builds a TLS 1.3 `KeyUpdate` handshake message (`0` = update_not_requested, `1` = update_requested). */
 build-key-update --request-update/bool=false -> ByteArray:
   return encode-handshake-message HS-KEY-UPDATE #[request-update ? 1 : 0]
+
+/** Encoded `ClientHello` plus optional PSK truncation offset for binder insertion. */
+class BuiltClientHello:
+  bytes/ByteArray
+  psk-truncation-end/int?
+
+  constructor .bytes .psk-truncation-end=null:
+
+/** Builds a TLS 1.3 `ClientHello` message. If $psk-identity is provided, `pre_shared_key` is encoded last with a zero binder placeholder. */
+build-client-hello
+    --random/ByteArray
+    --legacy-session-id/ByteArray
+    --cipher-suites/List
+    --server-name/string?
+    --alpn-protocols/List
+    --supported-groups/List
+    --offered-group/int
+    --key-share/ByteArray
+    --signature-algorithms/List
+    --record-size-limit/int?
+    --cookie/ByteArray?=null
+    --psk-identity/ByteArray?=null
+    --obfuscated-ticket-age/int=0
+    --psk-binder-len/int=0 -> BuiltClientHello:
+  exts := io.Buffer
+
+  // server_name (omitted if empty).
+  if server-name and not server-name.is-empty:
+    name-bytes := server-name.to-byte-array
+    sni := ByteArray (5 + name-bytes.size)
+    BIG-ENDIAN.put-uint16 sni 0 (3 + name-bytes.size)
+    sni[2] = 0x00  // host_name
+    BIG-ENDIAN.put-uint16 sni 3 name-bytes.size
+    sni.replace 5 name-bytes
+    exts.write (encode-extension_ EXT-SERVER-NAME sni)
+
+  // supported_versions (TLS 1.3 only: 0x0304).
+  exts.write (encode-extension_ EXT-SUPPORTED-VERSIONS #[2, 0x03, 0x04])
+
+  // supported_groups.
+  groups-buf := ByteArray (2 + supported-groups.size * 2)
+  BIG-ENDIAN.put-uint16 groups-buf 0 (supported-groups.size * 2)
+  supported-groups.size.repeat:
+    BIG-ENDIAN.put-uint16 groups-buf (2 + it * 2) (supported-groups[it] as int)
+  exts.write (encode-extension_ EXT-SUPPORTED-GROUPS groups-buf)
+
+  // signature_algorithms and signature_algorithms_cert.
+  sigs-buf := ByteArray (2 + signature-algorithms.size * 2)
+  BIG-ENDIAN.put-uint16 sigs-buf 0 (signature-algorithms.size * 2)
+  signature-algorithms.size.repeat:
+    BIG-ENDIAN.put-uint16 sigs-buf (2 + it * 2) (signature-algorithms[it] as int)
+  exts.write (encode-extension_ EXT-SIGNATURE-ALGORITHMS sigs-buf)
+  exts.write (encode-extension_ EXT-SIGNATURE-ALGORITHMS-CERT sigs-buf)
+
+  // alpn.
+  if not alpn-protocols.is-empty:
+    alpn-list := io.Buffer
+    alpn-protocols.do: | proto |
+      pb := (proto as string).to-byte-array
+      alpn-list.write-byte pb.size
+      alpn-list.write pb
+    alpn-items := alpn-list.bytes
+    alpn-payload := ByteArray (2 + alpn-items.size)
+    BIG-ENDIAN.put-uint16 alpn-payload 0 alpn-items.size
+    alpn-payload.replace 2 alpn-items
+    exts.write (encode-extension_ EXT-ALPN alpn-payload)
+
+  // record_size_limit (RFC 8449).
+  if record-size-limit:
+    rsl := ByteArray 2
+    BIG-ENDIAN.put-uint16 rsl 0 record-size-limit
+    exts.write (encode-extension_ EXT-RECORD-SIZE-LIMIT rsl)
+
+  // cookie (RFC 8446 Section 4.2.2, echoed after HelloRetryRequest).
+  if cookie:
+    ck := ByteArray (2 + cookie.size)
+    BIG-ENDIAN.put-uint16 ck 0 cookie.size
+    ck.replace 2 cookie
+    exts.write (encode-extension_ EXT-COOKIE ck)
+
+  // key_share.
+  ks-len := 4 + key-share.size
+  ks-payload := ByteArray (2 + ks-len)
+  BIG-ENDIAN.put-uint16 ks-payload 0 ks-len
+  BIG-ENDIAN.put-uint16 ks-payload 2 offered-group
+  BIG-ENDIAN.put-uint16 ks-payload 4 key-share.size
+  ks-payload.replace 6 key-share
+  exts.write (encode-extension_ EXT-KEY-SHARE ks-payload)
+
+  // psk_key_exchange_modes (always advertised so servers may issue NewSessionTicket).
+  exts.write (encode-extension_ EXT-PSK-KEY-EXCHANGE-MODES #[1, PSK-DHE-KE])
+
+  // pre_shared_key (MUST be the LAST extension).
+  psk-trunc-end/int? := null
+  if psk-identity:
+    id-entry-len := 2 + psk-identity.size + 4
+    binders-len := 1 + psk-binder-len
+    psk-payload := ByteArray (2 + id-entry-len + 2 + binders-len)
+    BIG-ENDIAN.put-uint16 psk-payload 0 id-entry-len
+    BIG-ENDIAN.put-uint16 psk-payload 2 psk-identity.size
+    psk-payload.replace 4 psk-identity
+    BIG-ENDIAN.put-uint32 psk-payload (4 + psk-identity.size) obfuscated-ticket-age
+    binders-offset := 2 + id-entry-len
+    BIG-ENDIAN.put-uint16 psk-payload binders-offset binders-len
+    psk-payload[binders-offset + 2] = psk-binder-len
+    exts.write (encode-extension_ EXT-PRE-SHARED-KEY psk-payload)
+
+  exts-bytes := exts.bytes
+  body := io.Buffer
+  body.big-endian.write-uint16 TLS-VERSION-12
+  body.write random
+  body.write-byte legacy-session-id.size
+  body.write legacy-session-id
+  body.big-endian.write-uint16 (cipher-suites.size * 2)
+  cipher-suites.do:
+    body.big-endian.write-uint16 (it as CipherSuite).id
+  body.write #[1, 0]  // legacy_compression_methods = [0]
+  body.big-endian.write-uint16 exts-bytes.size
+  body.write exts-bytes
+
+  msg := encode-handshake-message HS-CLIENT-HELLO body.bytes
+  if psk-identity:
+    psk-trunc-end = msg.size - (2 + 1 + psk-binder-len)
+  return BuiltClientHello msg psk-trunc-end
+
+/** Builds an empty client `Certificate` message echoing $context for `CertificateRequest`. */
+build-empty-client-certificate context/ByteArray -> ByteArray:
+  body := ByteArray (1 + context.size + 3)
+  body[0] = context.size
+  body.replace 1 context
+  // certificate_list length = 0 (already zero-initialized in remaining 3 bytes).
+  return encode-handshake-message HS-CERTIFICATE body
+
+/** Reads the 4-byte TLS handshake header `[type, body-len, end-offset]`. */
+parse-handshake-header reader/HandshakeReader --expected-type/int?=null --max-len/int=MAX-CLIENT-HELLO-SIZE -> List:
+  base := reader.processed
+  reader.set-limit (base + 4)
+  msg-type/int := 0
+  body-len/int := 0
+  err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
+    msg-type = reader.read-byte
+    body-len = reader.big-endian.read-uint24
+  if err:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated handshake header")
+  if expected-type != null and msg-type != expected-type:
+    throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected handshake type $expected-type, got $msg-type")
+  if body-len > max-len:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Handshake message exceeds maximum size $max-len")
+  end-offset := reader.processed + body-len
+  reader.set-limit end-offset
+  return [msg-type, body-len, end-offset]
+
+/** Parsed TLS 1.3 `ServerHello` or `HelloRetryRequest`. */
+class ParsedServerHello:
+  is-hrr/bool := false
+  random/ByteArray := #[]
+  legacy-session-id/ByteArray := #[]
+  cipher-suite-id/int := 0
+  selected-version/int? := null
+  selected-group/int? := null
+  key-share/ByteArray? := null
+  cookie/ByteArray? := null
+  selected-psk-identity/int? := null
+
+/** Parses a `ServerHello` or `HelloRetryRequest` from $reader. */
+parse-server-hello reader/HandshakeReader -> ParsedServerHello:
+  hdr := parse-handshake-header reader --expected-type=HS-SERVER-HELLO --max-len=MAX-SERVER-HELLO-SIZE
+  end-offset := hdr[2] as int
+  sh := ParsedServerHello
+
+  err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
+    legacy-version := reader.big-endian.read-uint16
+    if legacy-version != TLS-VERSION-12:
+      throw (TlsAlertException.fatal ALERT-PROTOCOL-VERSION "Invalid ServerHello legacy_version")
+    sh.random = reader.read-bytes 32
+    sh.is-hrr = sh.random == HRR-RANDOM
+    if not sh.is-hrr:
+      tail := sh.random[24..32]
+      if tail == TLS12-DOWNGRADE-SENTINEL_ or tail == TLS11-DOWNGRADE-SENTINEL_:
+        throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "TLS 1.3 downgrade sentinel detected")
+
+    sid-len := reader.read-byte
+    if sid-len > 32 or reader.processed + sid-len > end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ServerHello session ID")
+    sh.legacy-session-id = reader.read-bytes sid-len
+    if reader.processed + 3 > end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated ServerHello body")
+    sh.cipher-suite-id = reader.big-endian.read-uint16
+    comp-method := reader.read-byte
+    if comp-method != 0:
+      throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid ServerHello compression method")
+
+    if reader.processed + 2 > end-offset:
+      throw (TlsAlertException.fatal ALERT-MISSING-EXTENSION "Missing ServerHello extensions")
+    exts-len := reader.big-endian.read-uint16
+    if reader.processed + exts-len != end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ServerHello extensions length")
+
+    seen := {}
+    while reader.processed < end-offset:
+      if reader.processed + 4 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated ServerHello extension header")
+      ext-type := reader.big-endian.read-uint16
+      ext-len := reader.big-endian.read-uint16
+      if reader.processed + ext-len > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated ServerHello extension body")
+      if seen.contains ext-type:
+        throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Duplicate ServerHello extension $ext-type")
+      seen.add ext-type
+
+      if ext-type == EXT-SUPPORTED-VERSIONS:
+        if ext-len != 2:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ServerHello supported_versions length")
+        sh.selected-version = reader.big-endian.read-uint16
+      else if ext-type == EXT-KEY-SHARE:
+        if sh.is-hrr:
+          if ext-len != 2:
+            throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid HRR key_share length")
+          sh.selected-group = reader.big-endian.read-uint16
+        else:
+          if ext-len < 4:
+            throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ServerHello key_share")
+          sh.selected-group = reader.big-endian.read-uint16
+          ks-len := reader.big-endian.read-uint16
+          if 4 + ks-len != ext-len:
+            throw (TlsAlertException.fatal ALERT-DECODE-ERROR "ServerHello key_share length mismatch")
+          sh.key-share = reader.read-bytes ks-len
+      else if ext-type == EXT-COOKIE:
+        if not sh.is-hrr or ext-len < 3:
+          throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unexpected cookie extension")
+        ck-len := reader.big-endian.read-uint16
+        if 2 + ck-len != ext-len:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid cookie extension length")
+        sh.cookie = reader.read-bytes ck-len
+      else if ext-type == EXT-PRE-SHARED-KEY:
+        if sh.is-hrr or ext-len != 2:
+          throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid ServerHello pre_shared_key")
+        sh.selected-psk-identity = reader.big-endian.read-uint16
+      else:
+        throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unsupported ServerHello extension $ext-type")
+
+  if err:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated ServerHello")
+  if sh.selected-version != TLS-VERSION-13:
+    throw (TlsAlertException.fatal ALERT-PROTOCOL-VERSION "Server did not select TLS 1.3")
+  reader.sync-transcript
+  return sh
+
+/** Parsed `EncryptedExtensions` fields. */
+class ParsedEncryptedExtensions:
+  alpn-protocol/string? := null
+  record-size-limit/int? := null
+
+/** Parses and strictly validates `EncryptedExtensions` against solicited client extensions. */
+parse-encrypted-extensions
+    reader/HandshakeReader
+    --offered-alpn/List
+    --offered-sni/bool
+    --offered-record-size-limit/bool -> ParsedEncryptedExtensions:
+  hdr := parse-handshake-header reader --expected-type=HS-ENCRYPTED-EXTENSIONS --max-len=MAX-ENCRYPTED-EXTENSIONS-SIZE
+  end-offset := hdr[2] as int
+  out := ParsedEncryptedExtensions
+
+  err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
+    if reader.processed + 2 > end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated EncryptedExtensions")
+    exts-len := reader.big-endian.read-uint16
+    if reader.processed + exts-len != end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid EncryptedExtensions length")
+    seen := {}
+    while reader.processed < end-offset:
+      if reader.processed + 4 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated EncryptedExtensions item")
+      ext-type := reader.big-endian.read-uint16
+      ext-len := reader.big-endian.read-uint16
+      if reader.processed + ext-len > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "EncryptedExtensions item overflow")
+      if seen.contains ext-type:
+        throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Duplicate EncryptedExtensions $ext-type")
+      seen.add ext-type
+
+      if ext-type == EXT-SERVER-NAME:
+        if not offered-sni or ext-len != 0:
+          throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unexpected EncryptedExtensions server_name")
+      else if ext-type == EXT-SUPPORTED-GROUPS:
+        if ext-len < 4:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid EncryptedExtensions supported_groups")
+        list-len := reader.big-endian.read-uint16
+        if list-len < 2 or (list-len & 1) != 0 or 2 + list-len != ext-len:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid EncryptedExtensions supported_groups length")
+        reader.skip list-len
+      else if ext-type == EXT-ALPN:
+        if offered-alpn.is-empty or ext-len < 4:
+          throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unexpected EncryptedExtensions ALPN")
+        list-len := reader.big-endian.read-uint16
+        proto-len := reader.read-byte
+        if 2 + list-len != ext-len or 1 + proto-len != list-len or proto-len == 0:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid EncryptedExtensions ALPN")
+        proto := (reader.read-bytes proto-len).to-string-non-throwing
+        if not offered-alpn.contains proto:
+          throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server selected unoffered ALPN protocol")
+        out.alpn-protocol = proto
+      else if ext-type == EXT-RECORD-SIZE-LIMIT:
+        if not offered-record-size-limit or ext-len != 2:
+          throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unexpected record_size_limit")
+        rsl := reader.big-endian.read-uint16
+        if rsl < 64:
+          throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server record_size_limit < 64")
+        out.record-size-limit = rsl
+      else:
+        throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unsolicited EncryptedExtensions $ext-type")
+
+  if err:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated EncryptedExtensions")
+  reader.sync-transcript
+  return out
+
+/** Parses `CertificateRequest` body after its 4-byte header has already been read, returning context bytes. */
+parse-certificate-request-body reader/HandshakeReader end-offset/int -> ByteArray:
+  ctx := #[]
+  err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
+    if reader.processed + 1 > end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
+    ctx-len := reader.read-byte
+    if reader.processed + ctx-len + 2 > end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest context")
+    ctx = reader.read-bytes ctx-len
+    exts-len := reader.big-endian.read-uint16
+    if reader.processed + exts-len != end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest extensions")
+    reader.skip exts-len
+  if err:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
+  reader.sync-transcript
+  return ctx
+
+/** Parses server `Certificate` message body after its header, returning DER certificate chain. */
+parse-certificate-message-body reader/HandshakeReader end-offset/int -> List:
+  certs := []
+  err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
+    if reader.processed + 4 > end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated Certificate message")
+    ctx-len := reader.read-byte
+    if ctx-len != 0:
+      throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Non-empty server certificate_request_context")
+    list-len := reader.big-endian.read-uint24
+    if reader.processed + list-len != end-offset:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid Certificate list length")
+    while reader.processed < end-offset:
+      if certs.size >= MAX-CERT-CHAIN-LENGTH:
+        throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain exceeds $MAX-CERT-CHAIN-LENGTH certs")
+      if reader.processed + 3 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateEntry length")
+      der-len := reader.big-endian.read-uint24
+      if der-len == 0 or reader.processed + der-len + 2 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateEntry DER length")
+      certs.add (reader.read-bytes der-len)
+      ext-len := reader.big-endian.read-uint16
+      if reader.processed + ext-len > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateEntry extensions")
+      reader.skip ext-len
+  if err:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated Certificate message")
+  reader.sync-transcript
+  return certs
+
+/**
+Verifies the server's `CertificateVerify` handshake message body against $leaf-spki-der
+and $transcript-hash (`ecdsa_*` and `rsa_pss_rsae_*`).
+*/
+verify-server-certificate-verify
+    body/ByteArray
+    --leaf-spki-der/ByteArray
+    --transcript-hash/ByteArray
+    --offered-schemes/List -> none:
+  if body.size < 6:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateVerify")
+  scheme := BIG-ENDIAN.uint16 body 0
+  sig-len := BIG-ENDIAN.uint16 body 2
+  if 4 + sig-len != body.size:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateVerify length")
+  if not offered-schemes.contains scheme:
+    throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server used unoffered CertificateVerify scheme $scheme")
+
+  sig := body[4..]
+  // Build RFC 8446 Section 4.4.3 signed content: 64 * 0x20 || context || 0x00 || hash.
+  context := "TLS 1.3, server CertificateVerify".to-byte-array
+  signed-msg := ByteArray (64 + context.size + 1 + transcript-hash.size)
+  64.repeat: signed-msg[it] = 0x20
+  signed-msg.replace 64 context
+  signed-msg.replace (64 + context.size + 1) transcript-hash
+
+  verified := false
+  if scheme == SIGNATURE-ECDSA-SECP256R1-SHA256:
+    verified = verify-ecdsa-cert-verify_ leaf-spki-der signed-msg sig EcKey.SHA-256
+  else if scheme == SIGNATURE-ECDSA-P384-SHA384_:
+    verified = verify-ecdsa-cert-verify_ leaf-spki-der signed-msg sig EcKey.SHA-384
+  else if scheme == SIGNATURE-ECDSA-P521-SHA512_:
+    verified = verify-ecdsa-cert-verify_ leaf-spki-der signed-msg sig EcKey.SHA-512
+  else if scheme == SIGNATURE-RSA-PSS-RSAE-SHA256:
+    verified = verify-rsa-pss leaf-spki-der signed-msg sig --hash-bits=256
+  else if scheme == SIGNATURE-RSA-PSS-RSAE-SHA384:
+    verified = verify-rsa-pss leaf-spki-der signed-msg sig --hash-bits=384
+  else if scheme == SIGNATURE-RSA-PSS-RSAE-SHA512:
+    verified = verify-rsa-pss leaf-spki-der signed-msg sig --hash-bits=512
+  else:
+    throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Unsupported CertificateVerify scheme $scheme")
+
+  if not verified:
+    throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "Server CertificateVerify signature invalid")
+
+verify-ecdsa-cert-verify_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
+  ok := false
+  catch:
+    pub := EcKey.parse-public spki-der
+    ok = pub.verify message signature --hash=hash-id
+  return ok
+
+/** Parsed TLS 1.3 post-handshake `NewSessionTicket` message. */
+class ParsedNewSessionTicket:
+  lifetime-s/int
+  age-add/int
+  nonce/ByteArray
+  ticket/ByteArray
+
+  constructor --.lifetime-s --.age-add --.nonce --.ticket:
+
+/** Parses a `NewSessionTicket` body (excluding 4-byte handshake header). */
+parse-new-session-ticket body/ByteArray -> ParsedNewSessionTicket:
+  if body.size < 13:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated NewSessionTicket")
+  lifetime-s := BIG-ENDIAN.uint32 body 0
+  age-add := BIG-ENDIAN.uint32 body 4
+  nonce-len := body[8]
+  pos := 9 + nonce-len
+  if pos + 2 > body.size:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid NewSessionTicket nonce")
+  nonce := body[9..pos]
+  ticket-len := BIG-ENDIAN.uint16 body pos
+  pos += 2
+  if ticket-len == 0 or ticket-len > 4096 or pos + ticket-len + 2 > body.size:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid NewSessionTicket ticket length")
+  ticket := body[pos .. pos + ticket-len]
+  pos += ticket-len
+  exts-len := BIG-ENDIAN.uint16 body pos
+  pos += 2
+  if pos + exts-len != body.size:
+    throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid NewSessionTicket extensions")
+  return ParsedNewSessionTicket
+      --lifetime-s=lifetime-s
+      --age-add=age-add
+      --nonce=nonce
+      --ticket=ticket

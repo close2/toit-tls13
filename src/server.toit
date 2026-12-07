@@ -121,41 +121,21 @@ class ServerSocket implements tcp.ServerSocket:
     return tcp-server-socket_.local-address
 
   accept -> Socket?:
-    if closed_: return null
-    raw/tcp.Socket? := null
-    catch --unwind=(: not closed_):
-      raw = tcp-server-socket_.accept
-    if not raw or closed_: return null
-    return Socket.with-handshake raw (:: | sock allow-empty-eof |
-      ServerHandshake_.perform sock config_ --allow-empty-eof=allow-empty-eof
-    )
+    while not closed_:
+      raw/tcp.Socket? := null
+      catch --unwind=(: not closed_):
+        raw = tcp-server-socket_.accept
+      if closed_: return null
+      if raw:
+        return Socket.with-handshake raw (:: | sock allow-empty-eof |
+          ServerHandshake_.perform sock config_ --allow-empty-eof=allow-empty-eof
+        )
+    return null
 
   close -> none:
     if closed_: return
     closed_ = true
     tcp-server-socket_.close
-
-class TranscriptCollector_:
-  hashers_/Map := {:}  // hash-size -> crypto.Checksum
-
-  constructor suites/List:
-    suites.do: | item |
-      suite := item as CipherSuite
-      if not hashers_.contains suite.hash-size:
-        hashers_[suite.hash-size] = suite.new-hasher
-
-  add data/ByteArray from/int to/int -> none:
-    hashers_.do: | _ hasher |
-      hasher.add data from to
-
-  snapshot-all -> Map:
-    out := {:}
-    hashers_.do: | size hasher |
-      out[size] = hasher.clone.get
-    return out
-
-  take-hasher hash-size/int -> any:
-    return hashers_[hash-size]
 
 class ServerHandshake_:
   static perform

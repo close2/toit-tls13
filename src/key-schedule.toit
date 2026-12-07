@@ -91,6 +91,32 @@ class ApplicationSecrets:
       --.server-traffic-secret:
 
 /**
+Accumulates transcript hashes across one or more candidate $CipherSuite hash sizes
+until suite selection finalizes the active $KeySchedule.
+*/
+class TranscriptCollector_:
+  hashers_/Map := {:}  // hash-size -> crypto.Checksum
+
+  constructor suites/List:
+    suites.do: | item |
+      suite := item as CipherSuite
+      if not hashers_.contains suite.hash-size:
+        hashers_[suite.hash-size] = suite.new-hasher
+
+  add data/ByteArray from/int to/int -> none:
+    hashers_.do: | _ hasher |
+      hasher.add data from to
+
+  snapshot-all -> Map:
+    out := {:}
+    hashers_.do: | size hasher |
+      out[size] = hasher.clone.get
+    return out
+
+  take-hasher hash-size/int -> any:
+    return hashers_[hash-size]
+
+/**
 Role-agnostic TLS 1.3 transcript hash and key schedule (RFC 8446 Section 7.1).
 */
 class KeySchedule:

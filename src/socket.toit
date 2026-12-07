@@ -9,6 +9,7 @@ import net.tcp
 
 import .alert
 import .cipher-suite
+import .client show ClientConfig open-client-socket
 import .handshake-codec
 import .key-schedule
 import .record
@@ -26,6 +27,9 @@ class HandshakeSession:
   alpn-protocol/string?
   server-name/string?
   session-resumed/bool
+  is-client/bool
+  resumption-master-secret/ByteArray?
+  new-session-ticket-handler/Lambda?
 
   constructor
       --.suite
@@ -36,7 +40,10 @@ class HandshakeSession:
       --.write-secret
       --.alpn-protocol
       --.server-name
-      --.session-resumed:
+      --.session-resumed
+      --.is-client=false
+      --.resumption-master-secret=null
+      --.new-session-ticket-handler=null:
 
 /**
 TLS 1.3 socket implementing `net.tcp.Socket` over an underlying TCP socket.
@@ -66,6 +73,9 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
   key-schedule_/KeySchedule? := null
   read-secret_/ByteArray? := null
   write-secret_/ByteArray? := null
+  is-client_/bool := false
+  resumption-master-secret_/ByteArray? := null
+  new-session-ticket-handler_/Lambda? := null
 
   alpn-protocol_/string? := null
   server-name_/string? := null
@@ -85,6 +95,17 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
   */
   constructor.with-handshake .raw-socket_ .handshake-runner_:
     add-finalizer this:: this.close-silent_
+
+  /**
+  Creates a client TLS 1.3 socket over an already-connected TCP $raw-socket.
+
+  Performs the TLS 1.3 handshake lazily on first `in.read`/`out.write` (or eagerly via $handshake).
+  */
+  constructor.client
+      raw-socket/tcp.Socket
+      --server-name/string=""
+      --config/ClientConfig=ClientConfig:
+    return open-client-socket raw-socket --server-name=server-name --config=config
 
   /** Negotiated cipher suite, or `null` before handshake completion. */
   cipher-suite -> CipherSuite?:
@@ -148,6 +169,9 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
       alpn-protocol_ = session.alpn-protocol
       server-name_ = session.server-name
       session-resumed_ = session.session-resumed
+      is-client_ = session.is-client
+      resumption-master-secret_ = session.resumption-master-secret
+      new-session-ticket-handler_ = session.new-session-ticket-handler
       handshake-completed_ = true
       return true
     return false
@@ -202,23 +226,47 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
         : data
     handshake-frag-buffer_ = null
 
-    if combined[0] != HS-KEY-UPDATE:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected post-handshake message $combined[0]")
-    if combined.size < 4:
-      handshake-frag-buffer_ = combined.copy
-      return
+    cursor := 0
+    while cursor < combined.size:
+      avail := combined.size - cursor
+      msg-type := combined[cursor]
 
-    body-len := (combined[1] << 16) | (combined[2] << 8) | combined[3]
-    if body-len != 1:
-      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid KeyUpdate length $body-len")
-    if combined.size < 5:
-      handshake-frag-buffer_ = combined.copy
-      return
-    if combined.size > 5:
-      // RFC 8446 Section 5.1: KeyUpdate must align on a record boundary.
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes span KeyUpdate boundary")
+      if msg-type == HS-KEY-UPDATE:
+        if avail < 4:
+          handshake-frag-buffer_ = combined[cursor..].copy
+          return
+        body-len := (combined[cursor + 1] << 16) | (combined[cursor + 2] << 8) | combined[cursor + 3]
+        if body-len != 1:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid KeyUpdate length $body-len")
+        if avail < 5:
+          handshake-frag-buffer_ = combined[cursor..].copy
+          return
+        if cursor != 0 or combined.size != 5:
+          // RFC 8446 Section 5.1: KeyUpdate must align on a record boundary.
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes span KeyUpdate boundary")
+        handle-key-update_ combined[cursor + 4]
+        return
 
-    handle-key-update_ combined[4]
+      if msg-type == HS-NEW-SESSION-TICKET and is-client_:
+        if avail < 4:
+          handshake-frag-buffer_ = combined[cursor..].copy
+          return
+        body-len := (combined[cursor + 1] << 16) | (combined[cursor + 2] << 8) | combined[cursor + 3]
+        if body-len > MAX-NEW-SESSION-TICKET-SIZE:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "NewSessionTicket exceeds maximum size $body-len")
+        if avail < 4 + body-len:
+          handshake-frag-buffer_ = combined[cursor..].copy
+          return
+        parsed := parse-new-session-ticket combined[cursor + 4 .. cursor + 4 + body-len]
+        if new-session-ticket-handler_ and resumption-master-secret_:
+          psk := key-schedule_.derive-resumption-psk
+              --resumption-master-secret=resumption-master-secret_
+              --ticket-nonce=parsed.nonce
+          new-session-ticket-handler_.call parsed suite_ psk
+        cursor += 4 + body-len
+        continue
+
+      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected post-handshake message $msg-type")
 
   handle-key-update_ req/int -> none:
     if req != 0 and req != 1:
@@ -353,6 +401,10 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     if write-secret_:
       write-secret_.fill 0
       write-secret_ = null
+    if resumption-master-secret_:
+      resumption-master-secret_.fill 0
+      resumption-master-secret_ = null
+    new-session-ticket-handler_ = null
     key-schedule_ = null
     catch: raw-socket_.close
     mark-reader-closed_

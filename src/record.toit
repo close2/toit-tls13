@@ -133,7 +133,7 @@ TLS 1.3 record writer supporting plaintext handshake records and AEAD-encrypted 
 */
 class RecordWriter:
   writer_/io.Writer
-  suite_/CipherSuite
+  suite_/CipherSuite := ?
   write-keys_/TrafficKeys? := null
   max-plaintext-size_/int := DEFAULT-WRITE-RECORD-SIZE
 
@@ -142,6 +142,14 @@ class RecordWriter:
 
   constructor .writer_ .suite_ --max-plaintext-size/int=DEFAULT-WRITE-RECORD-SIZE:
     max-plaintext-size_ = clamp-record-size_ max-plaintext-size
+
+  /** Updates the cipher suite before encrypted keys are installed. */
+  set-suite suite/CipherSuite -> none:
+    suite_ = suite
+
+  /** Updates the local preferred outgoing plaintext chunk size (clamped to `[63, 16384]`). */
+  set-max-plaintext-size size/int -> none:
+    max-plaintext-size_ = clamp-record-size_ size
 
   /** Installs or rotates AEAD write keys (resets sequence number to 0). */
   set-write-keys keys/TrafficKeys -> none:
@@ -292,7 +300,7 @@ tag-verified AEAD decryption with zero persistent payload buffering when idle.
 */
 class RecordReader:
   reader_/io.Reader
-  suite_/CipherSuite
+  suite_/CipherSuite := ?
   read-keys_/TrafficKeys? := null
   allow-ccs/bool := false
   allow-plaintext-alerts/bool := false
@@ -305,6 +313,10 @@ class RecordReader:
   control-record-count_/int := 0
 
   constructor .reader_ .suite_ --.require-close-notify=true:
+
+  /** Updates the cipher suite before encrypted keys are installed. */
+  set-suite suite/CipherSuite -> none:
+    suite_ = suite
 
   /** Installs or rotates AEAD read keys (resets sequence number to 0). */
   set-read-keys keys/TrafficKeys -> none:

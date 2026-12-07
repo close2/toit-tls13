@@ -1,0 +1,8 @@
+dependencies:
+  host:
+    url: github.com/toitlang/pkg-host
+    version: ^1.22.0
+  tls13:
+    path: ../..
+environment:
+  sdk: ^2.0.0

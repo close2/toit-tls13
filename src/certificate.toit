@@ -12,6 +12,32 @@ SIGNATURE-ECDSA-SECP384R1-SHA384 ::= 0x0503
 /** TLS 1.3 SignatureScheme `ecdsa_secp521r1_sha512` (`0x0603`). */
 SIGNATURE-ECDSA-SECP521R1-SHA512 ::= 0x0603
 
+/** Parses all `-----BEGIN CERTIFICATE-----` blocks from $pem into DER `ByteArray`s. */
+parse-pem-certificates pem/string -> List:
+  BEGIN ::= "-----BEGIN CERTIFICATE-----"
+  END ::= "-----END CERTIFICATE-----"
+  certs := []
+  pos := 0
+  while true:
+    start := pem.index-of BEGIN pos
+    if start < 0: break
+    body-start := start + BEGIN.size
+    end := pem.index-of END body-start
+    if end < 0: throw "INVALID_PEM: missing END CERTIFICATE"
+    b64 := strip-pem-whitespace_ pem[body-start..end]
+    certs.add (base64.decode b64)
+    pos = end + END.size
+  if certs.is-empty:
+    throw "INVALID_PEM: no CERTIFICATE blocks found"
+  return certs
+
+strip-pem-whitespace_ s/string -> string:
+  out := io.Buffer
+  s.do: | c |
+    if c != '\n' and c != '\r' and c != ' ' and c != '\t':
+      out.write-byte c
+  return out.bytes.to-string
+
 /**
 Server X.509 certificate chain and matching ECDSA private key (`secp384r1` or `secp521r1`).
 */
@@ -68,7 +94,7 @@ class CertificateChain:
       --pem-chain/string
       --private-key/io.Data
       --password/string="":
-    certs := parse-pem-certificates_ pem-chain
+    certs := parse-pem-certificates pem-chain
     key := EcKey.parse-private private-key --password=password
     return CertificateChain --certificates=certs --private-key=key
 
@@ -125,28 +151,3 @@ class CertificateChain:
           break
       if matched: return i
     return -1
-
-  static parse-pem-certificates_ pem/string -> List:
-    BEGIN ::= "-----BEGIN CERTIFICATE-----"
-    END ::= "-----END CERTIFICATE-----"
-    certs := []
-    pos := 0
-    while true:
-      start := pem.index-of BEGIN pos
-      if start < 0: break
-      body-start := start + BEGIN.size
-      end := pem.index-of END body-start
-      if end < 0: throw "INVALID_PEM: missing END CERTIFICATE"
-      b64 := strip-whitespace_ pem[body-start..end]
-      certs.add (base64.decode b64)
-      pos = end + END.size
-    if certs.is-empty:
-      throw "INVALID_PEM: no CERTIFICATE blocks found"
-    return certs
-
-  static strip-whitespace_ s/string -> string:
-    out := io.Buffer
-    s.do: | c |
-      if c != '\n' and c != '\r' and c != ' ' and c != '\t':
-        out.write-byte c
-    return out.bytes.to-string

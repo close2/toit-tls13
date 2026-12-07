@@ -19,8 +19,14 @@ ALERT-RECORD-OVERFLOW ::= 22
 ALERT-HANDSHAKE-FAILURE ::= 40
 /** TLS alert description: bad_certificate (42). */
 ALERT-BAD-CERTIFICATE ::= 42
+/** TLS alert description: unsupported_certificate (43). */
+ALERT-UNSUPPORTED-CERTIFICATE ::= 43
+/** TLS alert description: certificate_expired (45). */
+ALERT-CERTIFICATE-EXPIRED ::= 45
 /** TLS alert description: illegal_parameter (47). */
 ALERT-ILLEGAL-PARAMETER ::= 47
+/** TLS alert description: unknown_ca (48). */
+ALERT-UNKNOWN-CA ::= 48
 /** TLS alert description: decode_error (50). */
 ALERT-DECODE-ERROR ::= 50
 /** TLS alert description: decrypt_error (51). */
