@@ -224,6 +224,8 @@ class ServerHandshake_:
             throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "ClientHello2 cipher_suites mismatch")
           if ch2.has-alpn-ext != ch1.has-alpn-ext or ch2.alpn-digest != ch1.alpn-digest:
             throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "ClientHello2 ALPN mismatch")
+          if ch2.has-sni-ext != ch1.has-sni-ext or ch2.server-name != ch1.server-name:
+            throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "ClientHello2 server_name mismatch")
           if ch2.p384-key-share == null or ch2.key-share-count != 1:
             throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "ClientHello2 must contain only the requested secp384r1 key_share")
           ch = ch2
@@ -263,63 +265,71 @@ class ServerHandshake_:
             throw (TlsAlertException.fatal ALERT-HANDSHAKE-FAILURE "Client does not support server signature scheme")
 
         // Serialize asymmetric P-384 operations to bound transient mbedTLS C heap.
+        server-point/ByteArray := #[]
         config.handshake-semaphore_.down
         try:
           eph := config.acquire-ephemeral-key-pair
           if not config.is-ephemeral-cached:
             single-use-eph = eph
           shared-secret = compute-p384-shared-secret eph.private-key ch.p384-key-share
-          server-point := encode-p384-key-share eph
-
-          sh := build-server-hello
-              --random=(crypto.random --size=32)
-              --legacy-session-id=ch.legacy-session-id
-              --cipher-suite-id=suite.id
-              --p384-key-share=server-point
-              --selected-psk-identity=selected-psk-index
-          key-schedule.add-transcript sh
-          record-writer.write-plaintext-handshake sh
-          if not did-hrr:
-            record-writer.write-change-cipher-spec
-
-          early-secret = key-schedule.derive-early-secret --psk=resumed-psk
-          hs-secrets = key-schedule.derive-handshake-secrets
-              --early-secret=early-secret
-              --shared-secret=shared-secret
-              --server-hello-transcript-hash=key-schedule.transcript-hash
-
-          record-writer.set-write-keys (TrafficKeys.from-secret suite hs-secrets.server-traffic-secret)
-          record-reader.set-read-keys (TrafficKeys.from-secret suite hs-secrets.client-traffic-secret)
-          record-reader.allow-plaintext-alerts = true
-
-          rsl-for-ee/int? := null
-          if ch.record-size-limit:
-            record-writer.apply-peer-record-size-limit ch.record-size-limit
-            record-reader.set-local-record-size-limit config.record-size-limit
-            rsl-for-ee = config.record-size-limit
-
-          ee := build-encrypted-extensions
-              --selected-alpn=selected-alpn
-              --record-size-limit=rsl-for-ee
-              --echo-empty-sni=(ch.server-name != null)
-          key-schedule.add-transcript ee
-          record-writer.write-handshake-flight ee
-
-          if not is-resumed:
-            write-certificate-message
-                --certificates=config.certificate.certificates
-                --key-schedule=key-schedule
-                --record-writer=record-writer
-
-            sig := config.certificate.sign-certificate-verify key-schedule.transcript-hash
-            cv := build-certificate-verify
-                --signature-scheme=config.certificate.signature-scheme
-                --signature=sig
-            key-schedule.add-transcript cv
-            record-writer.write-handshake-flight cv
+          server-point = encode-p384-key-share eph
         finally:
           critical-do --no-respect-deadline:
             config.handshake-semaphore_.up
+
+        sh := build-server-hello
+            --random=(crypto.random --size=32)
+            --legacy-session-id=ch.legacy-session-id
+            --cipher-suite-id=suite.id
+            --p384-key-share=server-point
+            --selected-psk-identity=selected-psk-index
+        key-schedule.add-transcript sh
+        record-writer.write-plaintext-handshake sh
+        if not did-hrr:
+          record-writer.write-change-cipher-spec
+
+        early-secret = key-schedule.derive-early-secret --psk=resumed-psk
+        hs-secrets = key-schedule.derive-handshake-secrets
+            --early-secret=early-secret
+            --shared-secret=shared-secret
+            --server-hello-transcript-hash=key-schedule.transcript-hash
+
+        record-writer.set-write-keys (TrafficKeys.from-secret suite hs-secrets.server-traffic-secret)
+        record-reader.set-read-keys (TrafficKeys.from-secret suite hs-secrets.client-traffic-secret)
+        record-reader.allow-plaintext-alerts = true
+
+        rsl-for-ee/int? := null
+        if ch.record-size-limit:
+          record-writer.apply-peer-record-size-limit ch.record-size-limit
+          record-reader.set-local-record-size-limit config.record-size-limit
+          rsl-for-ee = config.record-size-limit
+
+        ee := build-encrypted-extensions
+            --selected-alpn=selected-alpn
+            --record-size-limit=rsl-for-ee
+            --echo-empty-sni=(ch.server-name != null)
+        key-schedule.add-transcript ee
+        record-writer.write-handshake-flight ee
+
+        if not is-resumed:
+          write-certificate-message
+              --certificates=config.certificate.certificates
+              --key-schedule=key-schedule
+              --record-writer=record-writer
+
+          cert-hash := key-schedule.transcript-hash
+          sig/ByteArray := #[]
+          config.handshake-semaphore_.down
+          try:
+            sig = config.certificate.sign-certificate-verify cert-hash
+          finally:
+            critical-do --no-respect-deadline:
+              config.handshake-semaphore_.up
+          cv := build-certificate-verify
+              --signature-scheme=config.certificate.signature-scheme
+              --signature=sig
+          key-schedule.add-transcript cv
+          record-writer.write-handshake-flight cv
 
         server-verify := key-schedule.compute-finished-verify-data
             --base-key=hs-secrets.server-traffic-secret
@@ -336,29 +346,29 @@ class ServerHandshake_:
         // Switch server write keys to application traffic secret before reading client Finished.
         record-writer.set-write-keys (TrafficKeys.from-secret suite app-secrets.server-traffic-secret)
 
-        // Read client Finished under client_handshake_traffic_secret.
-        client-fin-rec := record-reader.read-encrypted
-        if not client-fin-rec:
-          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "EOF waiting for client Finished")
-        if client-fin-rec.content-type != RECORD-TYPE-HANDSHAKE:
-          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected client Finished handshake record")
-        client-fin-bytes := client-fin-rec.read-all
-        if client-fin-bytes.size != 4 + suite.hash-size:
-          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid client Finished message size")
-        if client-fin-bytes[0] != HS-FINISHED:
-          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected client Finished, got $client-fin-bytes[0]")
-        fin-len := (client-fin-bytes[1] << 16) | (client-fin-bytes[2] << 8) | client-fin-bytes[3]
-        if fin-len != suite.hash-size:
+        // Read client Finished under client_handshake_traffic_secret (supporting fragmented records).
+        pre-client-fin-hash := key-schedule.transcript-hash
+        fin-reader := HandshakeReader
+            (:: read-encrypted-hs-chunk_ record-reader)
+            --transcript-sink=(:: | b from to | key-schedule.add-transcript b from to)
+        fin-hdr := parse-handshake-header fin-reader --expected-type=HS-FINISHED --max-len=suite.hash-size
+        if (fin-hdr[1] as int) != suite.hash-size:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid client Finished body length")
+        client-verify/ByteArray := #[]
+        fin-err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
+          client-verify = fin-reader.read-bytes suite.hash-size
+        if fin-err:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated client Finished")
+        fin-reader.sync-transcript
+        if fin-reader.has-buffered-chunk:
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes after client Finished")
 
-        client-verify := client-fin-bytes[4..]
         expected-client-verify := key-schedule.compute-finished-verify-data
             --base-key=hs-secrets.client-traffic-secret
-            --transcript-hash=key-schedule.transcript-hash
+            --transcript-hash=pre-client-fin-hash
         if not constant-time-equals expected-client-verify client-verify:
           throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "Client Finished verify_data mismatch")
 
-        key-schedule.add-transcript client-fin-bytes
         record-reader.allow-ccs = false
         record-reader.allow-plaintext-alerts = false
         record-reader.set-read-keys (TrafficKeys.from-secret suite app-secrets.client-traffic-secret)
@@ -404,14 +414,22 @@ class ServerHandshake_:
       if res-master: res-master.fill 0
       if res-psk: res-psk.fill 0
       if is-exception:
-        if exception is TlsAlertException:
-          alert := exception as TlsAlertException
+        exc := exception.value
+        if exc is TlsAlertException:
+          alert := exc as TlsAlertException
           if not alert.from-peer:
             catch: record-writer.write-alert ALERT-LEVEL-FATAL alert.description
-        else if exception == DEADLINE-EXCEEDED-ERROR:
+        else if exc == DEADLINE-EXCEEDED-ERROR:
           catch: record-writer.write-alert ALERT-LEVEL-FATAL ALERT-HANDSHAKE-FAILURE
         record-writer.close
         record-reader.close
+
+  static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
+    rec := record-reader.read-encrypted
+    if not rec: return null
+    if rec.content-type != RECORD-TYPE-HANDSHAKE:
+      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected client Finished handshake record")
+    return rec.read-all
 
   static validate-client-hello-common_ ch/ParsedClientHello -> none:
     if not ch.has-supported-versions-ext or not ch.supports-tls13:

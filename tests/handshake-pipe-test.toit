@@ -45,6 +45,9 @@ class MemorySocket_ extends Object with io.CloseableInMixin io.CloseableOutMixin
   closed_/bool := false
   recorded-writes/List := []
   record-writes/bool := false
+  stall-write-latch/monitor.Latch? := null
+  stall-on-write-call/int := -1
+  write-calls_/int := 0
 
   constructor .in-q_ .out-q_:
 
@@ -63,6 +66,9 @@ class MemorySocket_ extends Object with io.CloseableInMixin io.CloseableOutMixin
 
   try-write_ data/io.Data from/int to/int -> int:
     if closed_: throw "Broken pipe"
+    write-calls_++
+    if stall-write-latch and write-calls_ == stall-on-write-call:
+      stall-write-latch.get
     if to == from: return 0
     buf := ByteArray (to - from)
     data.write-to-byte-array buf --at=0 from to
@@ -899,6 +905,193 @@ test-negative-alerts-and-empty-eof:
   expect (err3 is TlsAlertException)
   expect-equals ALERT-NO-APPLICATION-PROTOCOL (err3 as TlsAlertException).description
 
+test-security-audit-regressions:
+  harness := TestServerHarness_ --handshake-timeout=(Duration --ms=2000)
+
+  // TLS-04: CertificateVerify rejects ECDSA curve/scheme mismatch (P-384 SPKI with 0x0403).
+  p384-kp := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
+  cv-err := catch:
+    verify-server-certificate-verify
+        #[0x04, 0x03, 0x00, 0x04, 0x30, 0x02, 0x00, 0x00]
+        --leaf-spki-der=p384-kp.public-key.der
+        --transcript-hash=(ByteArray 32)
+        --offered-schemes=[SIGNATURE-ECDSA-SECP256R1-SHA256, SIGNATURE-ECDSA-SECP384R1-SHA384]
+  expect (cv-err is TlsAlertException)
+  expect-equals ALERT-DECRYPT-ERROR (cv-err as TlsAlertException).description
+
+  // TLS-06: ClientSessionTicket clamps lifetime to 7 days (604800s) and treats 0s as invalid.
+  t-long := ClientSessionTicket
+      --server-name="example.com"
+      --suite=TLS-AES-256-GCM-SHA384
+      --ticket=#[1, 2, 3]
+      --psk=(ByteArray 48: 0xaa)
+      --ticket-age-add=0
+      --lifetime-s=9_999_999
+  expect-equals 604_800 t-long.lifetime-s
+  expect t-long.is-valid
+  t-zero := ClientSessionTicket
+      --server-name="example.com"
+      --suite=TLS-AES-256-GCM-SHA384
+      --ticket=#[1, 2, 3]
+      --psk=(ByteArray 48: 0xbb)
+      --ticket-age-add=0
+      --lifetime-s=0
+  expect-equals 0 t-zero.lifetime-s
+  expect-not t-zero.is-valid
+
+  // TLS-07: Blocking TCP write on one handshake does not starve concurrent handshake (max-concurrent-handshakes=1).
+  pair-stall := MemorySocket_.pair
+  c-stall := pair-stall[0] as MemorySocket_
+  s-stall := pair-stall[1] as MemorySocket_
+  stall-latch := monitor.Latch
+  s-stall.stall-write-latch = stall-latch
+  s-stall.stall-on-write-call = 1
+  harness.raw-server.enqueue s-stall
+  ss-stall := harness.tls-server.accept
+  stall-task-done := monitor.Latch
+  task::
+    catch: ss-stall.in.read
+    stall-task-done.set true
+  eph-stall := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
+  ch-stall := build-test-client-hello --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph-stall]]
+  (RecordWriter c-stall.out TLS-AES-256-GCM-SHA384).write-plaintext-handshake ch-stall
+  sleep --ms=20
+
+  // Second handshake must complete promptly while first is stalled on raw socket write!
+  pair-fast := MemorySocket_.pair
+  c-fast := pair-fast[0] as MemorySocket_
+  s-fast := pair-fast[1] as MemorySocket_
+  harness.raw-server.enqueue s-fast
+  ss-fast := harness.tls-server.accept
+  fast-done := monitor.Latch
+  task::
+    expect-equals "fast-ok" ss-fast.in.read-string
+    ss-fast.out.write "fast-ack"
+    ss-fast.close
+    fast-done.set true
+  res-fast := run-client-handshake c-fast
+  res-fast.writer.write-encrypted "fast-ok".to-byte-array
+  expect-equals "fast-ack" res-fast.reader.read-encrypted.read-all.to-string
+  res-fast.writer.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+  expect fast-done.get
+
+  stall-latch.set true
+  c-stall.close
+  s-stall.close
+  stall-task-done.get
+
+  // TLS-09a: ClientHello2 changing SNI after HRR rejected with ALERT-ILLEGAL-PARAMETER.
+  pair-hrr-sni := MemorySocket_.pair
+  c-hrr-sni := pair-hrr-sni[0] as MemorySocket_
+  s-hrr-sni := pair-hrr-sni[1] as MemorySocket_
+  harness.raw-server.enqueue s-hrr-sni
+  ss-hrr-sni := harness.tls-server.accept
+  hrr-sni-err := monitor.Latch
+  task::
+    hrr-sni-err.set (catch: ss-hrr-sni.in.read)
+  rw-hrr := RecordWriter c-hrr-sni.out TLS-AES-256-GCM-SHA384
+  sid-hrr := crypto.random --size=32
+  ch1-sni := build-test-client-hello
+      --session-id=sid-hrr
+      --sni="first.local"
+      --groups=[0x001d, GROUP-SECP384R1]
+      --key-shares=[[0x001d, ByteArray 32: 0x33]]
+  rw-hrr.write-plaintext-handshake ch1-sni
+  read-plaintext-server-hello c-hrr-sni.in
+  c-hrr-sni.in.read-bytes 6  // CCS
+  eph-hrr := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
+  ch2-sni := build-test-client-hello
+      --session-id=sid-hrr
+      --sni="second.local"
+      --groups=[0x001d, GROUP-SECP384R1]
+      --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph-hrr]]
+  rw-hrr.write-change-cipher-spec
+  rw-hrr.write-plaintext-handshake ch2-sni
+  caught-hrr-sni := hrr-sni-err.get
+  expect (caught-hrr-sni is TlsAlertException)
+  expect-equals ALERT-ILLEGAL-PARAMETER (caught-hrr-sni as TlsAlertException).description
+
+  // TLS-09b: Server accepts client Finished fragmented across two encrypted TLS records.
+  pair-frag := MemorySocket_.pair
+  c-frag := pair-frag[0] as MemorySocket_
+  s-frag := pair-frag[1] as MemorySocket_
+  harness.raw-server.enqueue s-frag
+  ss-frag := harness.tls-server.accept
+  frag-done := monitor.Latch
+  task::
+    expect-equals "frag-fin-ok" ss-frag.in.read-string
+    ss-frag.close
+    frag-done.set true
+
+  suite := TLS-AES-256-GCM-SHA384
+  ks-f := KeySchedule suite
+  rw-f := RecordWriter c-frag.out suite
+  rr-f := RecordReader c-frag.in suite
+  rr-f.allow-ccs = true
+  eph-f := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
+  ch-f := build-test-client-hello --groups=[GROUP-SECP384R1] --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph-f]]
+  ks-f.add-transcript ch-f
+  rw-f.write-plaintext-handshake ch-f
+  sh-f := read-plaintext-server-hello c-frag.in
+  sh-f-exts := parse-server-hello-extensions sh-f
+  server-pt-f := (sh-f-exts[EXT-KEY-SHARE] as ByteArray)[4..]
+  shared-f := compute-p384-shared-secret eph-f.private-key server-pt-f
+  ks-f.add-transcript sh-f
+  hs-f := ks-f.derive-handshake-secrets
+      --early-secret=(ks-f.derive-early-secret)
+      --shared-secret=shared-f
+      --server-hello-transcript-hash=ks-f.transcript-hash
+  rr-f.set-read-keys (TrafficKeys.from-secret suite hs-f.server-traffic-secret)
+  rw-f.set-write-keys (TrafficKeys.from-secret suite hs-f.client-traffic-secret)
+  rem-f/ByteArray? := null
+  4.repeat:
+    msg := read-hs-message rr-f rem-f
+    ks-f.add-transcript (msg[1] as ByteArray)
+    rem-f = msg[2] ? (msg[2] as ByteArray) : null
+  app-f := ks-f.derive-application-secrets
+      --handshake-secret=hs-f.handshake-secret
+      --server-finished-transcript-hash=ks-f.transcript-hash
+  rw-f.write-change-cipher-spec
+  c-fin-f := build-finished (ks-f.compute-finished-verify-data --base-key=hs-f.client-traffic-secret --transcript-hash=ks-f.transcript-hash)
+  // Split client Finished across 2 records (10 bytes + remaining bytes).
+  rw-f.write-encrypted c-fin-f[..10] --content-type=RECORD-TYPE-HANDSHAKE
+  rw-f.write-encrypted c-fin-f[10..] --content-type=RECORD-TYPE-HANDSHAKE
+  rw-f.set-write-keys (TrafficKeys.from-secret suite app-f.client-traffic-secret)
+  rw-f.write-encrypted "frag-fin-ok".to-byte-array
+  rw-f.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+  expect frag-done.get
+
+  // TLS-09c: Non-empty CertificateEntry extensions rejected with ALERT-UNSUPPORTED-EXTENSION.
+  cert-entry := #[0x01, 0x02, 0x03]
+  cert-msg-body := #[
+    0x00,  // empty context
+    0x00, 0x00, 10,  // cert_list length = 3 + 3 + 2 + 2
+    0x00, 0x00, 3,
+    0x01, 0x02, 0x03,
+    0x00, 0x02,  // non-empty extensions length
+    0xaa, 0xbb,
+  ]
+  cert-hs := ByteArray (4 + cert-msg-body.size)
+  cert-hs[0] = HS-CERTIFICATE
+  cert-hs[3] = cert-msg-body.size
+  cert-hs.replace 4 cert-msg-body
+  supplied := false
+  hs-cert-r := HandshakeReader (::
+    if supplied: null
+    else:
+      supplied = true
+      cert-hs
+  )
+  hdr-c := parse-handshake-header hs-cert-r --expected-type=HS-CERTIFICATE
+  cert-ext-err := catch: parse-certificate-message-body hs-cert-r (hdr-c[2] as int)
+  expect (cert-ext-err is TlsAlertException)
+  expect-equals ALERT-UNSUPPORTED-EXTENSION (cert-ext-err as TlsAlertException).description
+
+expect-alert expected-desc/int [block] -> none:
+  err := catch: block.call
+  expect (err is TlsAlertException)
+  expect-equals expected-desc (err as TlsAlertException).description
+
 main:
   test-certificate-validation-p256-and-mismatch
   test-1rtt-key-update-resumption-and-corking
@@ -906,4 +1099,5 @@ main:
   test-m2-multi-suite-negotiation
   test-h1-h2-h4-m3-hardening
   test-negative-alerts-and-empty-eof
+  test-security-audit-regressions
   print "handshake-pipe-test: ALL PASSED"
