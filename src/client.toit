@@ -67,12 +67,13 @@ class ClientSessionTicket:
       --.ticket
       --.psk
       --.ticket-age-add
-      --.lifetime-s
+      --lifetime-s/int
       --.received-monotonic-us=Time.monotonic-us:
+    this.lifetime-s = max 0 (min lifetime-s MAX-SESSION-TICKET-LIFETIME-S)
 
   /** Whether this ticket has not exceeded its server-advertised lifetime. */
   is-valid -> bool:
-    if psk.is-empty or ticket.is-empty: return false
+    if lifetime-s <= 0 or psk.is-empty or ticket.is-empty: return false
     elapsed-us := Time.monotonic-us - received-monotonic-us
     return elapsed-us >= 0 and elapsed-us < lifetime-s * 1_000_000
 
@@ -99,7 +100,11 @@ class ClientConfig:
   alpn-protocols/List
   /** List of $TrustAnchor objects used to verify server chains. */
   trust-roots/List
-  /** Optional list of 32-byte SHA-256 `SubjectPublicKeyInfo` pins. */
+  /**
+  Optional list of 32-byte SHA-256 `SubjectPublicKeyInfo` pins.
+  When `--trust-roots` is omitted, checks pins against the leaf or a verified intermediate CA;
+  when `--trust-roots` is provided, checks pins across the full verified chain and matched trust anchor.
+  */
   spki-pins/List
   /** Maximum total duration allowed for the handshake. */
   handshake-timeout/Duration
@@ -111,8 +116,13 @@ class ClientConfig:
   session-ticket/ClientSessionTicket?
   /** Optional callback receiving newly issued $ClientSessionTicket instances. */
   on-session-ticket/Lambda?
-  /** Whether to validate certificate `validity` timestamps when system time is synchronized. */
+  /** Whether to validate certificate `validity` timestamps against system time. */
   verify-time/bool
+  /**
+  Whether to permit connections when `--verify-time=true` and the system clock is unsynchronized
+  (still rejects certificates expired before the minimum valid epoch).
+  */
+  allow-unsynced-clock/bool
   /** Whether to enforce RFC 6125 hostname/IP SAN matching against `--server-name`. */
   verify-hostname/bool
   /** Whether peer TCP EOF without `close_notify` raises `io.Reader.UNEXPECTED-END-OF-READER`. */
@@ -131,6 +141,7 @@ class ClientConfig:
       --.session-ticket=null
       --.on-session-ticket=null
       --.verify-time=true
+      --.allow-unsynced-clock=false
       --.verify-hostname=true
       --.require-close-notify=false:
     if cipher-suites.is-empty:
@@ -373,6 +384,7 @@ class ClientHandshake_:
               --trust-roots=config.trust-roots
               --spki-pins=config.spki-pins
               --verify-time=config.verify-time
+              --allow-unsynced-clock=config.allow-unsynced-clock
               --verify-hostname=config.verify-hostname
           cert-transcript-hash := key-schedule.transcript-hash
 
@@ -436,14 +448,17 @@ class ClientHandshake_:
           user-cb := config.on-session-ticket
           bound-name := server-name
           ticket-cb = :: | parsed/ParsedNewSessionTicket negotiated-suite/CipherSuite psk/ByteArray |
-            t := ClientSessionTicket
-                --server-name=bound-name
-                --suite=negotiated-suite
-                --ticket=parsed.ticket
-                --psk=psk
-                --ticket-age-add=parsed.age-add
-                --lifetime-s=parsed.lifetime-s
-            user-cb.call t
+            if parsed.lifetime-s <= 0:
+              psk.fill 0
+            else:
+              t := ClientSessionTicket
+                  --server-name=bound-name
+                  --suite=negotiated-suite
+                  --ticket=parsed.ticket
+                  --psk=psk
+                  --ticket-age-add=parsed.age-add
+                  --lifetime-s=(min parsed.lifetime-s MAX-SESSION-TICKET-LIFETIME-S)
+              user-cb.call t
 
         return HandshakeSession
             --suite=suite
@@ -466,10 +481,15 @@ class ClientHandshake_:
       if app-secrets: app-secrets.master-secret.fill 0
       if is-exception:
         if res-master: res-master.fill 0
-        record-reader.close
+        exc := exception.value
+        if exc is TlsAlertException:
+          alert := exc as TlsAlertException
+          if not alert.from-peer:
+            catch: record-writer.write-alert ALERT-LEVEL-FATAL alert.description
+        else if exc == DEADLINE-EXCEEDED-ERROR:
+          catch: record-writer.write-alert ALERT-LEVEL-FATAL ALERT-HANDSHAKE-FAILURE
         record-writer.close
-        if exception is TlsAlertException and not (exception as TlsAlertException).from-peer:
-          record-writer.write-alert ALERT-LEVEL-FATAL (exception as TlsAlertException).description
+        record-reader.close
 
   static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
     rec := record-reader.read-encrypted

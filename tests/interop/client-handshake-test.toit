@@ -7,13 +7,17 @@ import expect show *
 import host.directory
 import host.file
 import host.pipe
+import io
 import monitor
 import net
+import net.tcp
 
 import tls13 show
+    ALERT-BAD-CERTIFICATE
     CertificateChain
     ClientConfig
     ClientSessionTicket
+    GROUP-SECP384R1
     ServerConfig
     ServerSocket
     Socket
@@ -28,6 +32,7 @@ main:
   network := net.open
   try:
     test-pure-toit-loopback-and-hrr tmp network
+    test-encrypted-handshake-alert tmp network
     test-openssl-server-variants tmp network
     test-live-cloudflare network
     print "client-handshake-test: ALL PASSED"
@@ -131,6 +136,160 @@ test-pure-toit-loopback-and-hrr tmp/string network/net.Client -> none:
     c2.out.close
     expect-equals "ECHO:resumed-ok" c2.in.read-all.to-string
     c2.close
+  finally:
+    tls-server.close
+    srv-task.cancel
+
+class AlertPipe_:
+  chunks_/Deque := Deque
+  signal_/monitor.Signal := monitor.Signal
+  closed_/bool := false
+
+  push data/ByteArray -> none:
+    if closed_: throw "Broken pipe"
+    if data.size == 0: return
+    chunks_.add data
+    signal_.raise
+
+  close -> none:
+    closed_ = true
+    signal_.raise
+
+  read -> ByteArray?:
+    while chunks_.is-empty:
+      if closed_: return null
+      signal_.wait: (not chunks_.is-empty) or closed_
+    return chunks_.remove-first as ByteArray
+
+class AlertMemSocket_ extends Object with io.CloseableInMixin io.CloseableOutMixin implements tcp.Socket:
+  in-q_/AlertPipe_
+  out-q_/AlertPipe_
+  no-delay/bool := false
+  closed_/bool := false
+  writes/List := []
+  fail-after-writes/int := -1
+  write-count_/int := 0
+
+  constructor .in-q_ .out-q_:
+
+  static pair -> List:
+    c-to-s := AlertPipe_
+    s-to-c := AlertPipe_
+    return [AlertMemSocket_ s-to-c c-to-s, AlertMemSocket_ c-to-s s-to-c]
+
+  read_ -> ByteArray?:
+    return in-q_.read
+
+  close-reader_ -> none:
+    in-q_.close
+
+  try-write_ data/io.Data from/int to/int -> int:
+    if closed_: throw "Broken pipe"
+    write-count_++
+    if fail-after-writes >= 0 and write-count_ > fail-after-writes:
+      throw "Broken pipe"
+    if to == from: return 0
+    buf := ByteArray (to - from)
+    data.write-to-byte-array buf --at=0 from to
+    writes.add buf.copy
+    out-q_.push buf
+    return buf.size
+
+  close-writer_ -> none:
+    out-q_.close
+
+  read -> ByteArray?: return read_
+  write data/io.Data from/int=0 to/int=data.byte-size -> int: return try-write_ data from to
+  close-write -> none: close-writer_
+
+  close -> none:
+    if closed_: return
+    closed_ = true
+    in-q_.close
+    out-q_.close
+    mark-reader-closed_
+    mark-writer-closed_
+
+  local-address -> net.SocketAddress:
+    return net.SocketAddress (net.IpAddress.parse "127.0.0.1") 443
+
+  peer-address -> net.SocketAddress:
+    return net.SocketAddress (net.IpAddress.parse "127.0.0.1") 12345
+
+  mtu -> int: return 1500
+
+class AlertFakeServerSocket_ implements tcp.ServerSocket:
+  pending_/Deque := Deque
+  signal_/monitor.Signal := monitor.Signal
+  closed_/bool := false
+
+  enqueue sock/tcp.Socket -> none:
+    pending_.add sock
+    signal_.raise
+
+  accept -> tcp.Socket?:
+    while pending_.is-empty:
+      if closed_: return null
+      signal_.wait: (not pending_.is-empty) or closed_
+    return pending_.remove-first as tcp.Socket
+
+  local-address -> net.SocketAddress:
+    return net.SocketAddress (net.IpAddress.parse "127.0.0.1") 443
+
+  close -> none:
+    closed_ = true
+    signal_.raise
+
+test-encrypted-handshake-alert tmp/string network/net.Client -> none:
+  // TLS-05: Handshake failure after ServerHello must emit an encrypted alert (record type 23),
+  // not plaintext (21), and write failure when sending the alert must not mask TlsAlertException.
+  files := generate-ca-signed-cert tmp "alert" ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:secp384r1"] "localhost" "DNS:localhost,IP:127.0.0.1"
+  ca-pem := (file.read-contents (files[0] as string)).to-string
+  cert-pem := (file.read-contents (files[1] as string)).to-string
+  key-pem := file.read-contents (files[2] as string)
+  anchors := TrustAnchor.list-from-pem ca-pem
+
+  chain := CertificateChain.from-pem --pem-chain=cert-pem --private-key=key-pem
+  srv-cfg := ServerConfig --certificate=chain
+  fake-srv := AlertFakeServerSocket_
+  tls-server := ServerSocket fake-srv srv-cfg
+
+  srv-task := task::
+    while ss := tls-server.accept:
+      task::
+        try:
+          catch: ss.in.read
+        finally:
+          catch: ss.close
+
+  try:
+    // Case 1: Hostname mismatch fails after ServerHello and emits encrypted alert record (23).
+    pair1 := AlertMemSocket_.pair
+    c-mem := pair1[0] as AlertMemSocket_
+    s-mem := pair1[1] as AlertMemSocket_
+    fake-srv.enqueue s-mem
+    sock := Socket.client c-mem --server-name="wrong-host.example.com" --config=(ClientConfig --trust-roots=anchors --preferred-groups=[GROUP-SECP384R1])
+    err := catch: sock.handshake
+    expect (err is TlsAlertException)
+    expect-equals ALERT-BAD-CERTIFICATE (err as TlsAlertException).description
+    last := c-mem.writes.last as ByteArray
+    expect-equals 23 last[0]
+    expect-equals 3 last[1]
+    expect-equals 3 last[2]
+    expect-equals (5 + 19) last.size
+    sock.close
+
+    // Case 2: Broken pipe while writing fatal alert must not mask original TlsAlertException.
+    pair2 := AlertMemSocket_.pair
+    c-mem2 := pair2[0] as AlertMemSocket_
+    s-mem2 := pair2[1] as AlertMemSocket_
+    c-mem2.fail-after-writes = 2
+    fake-srv.enqueue s-mem2
+    sock2 := Socket.client c-mem2 --server-name="wrong-host.example.com" --config=(ClientConfig --trust-roots=anchors --preferred-groups=[GROUP-SECP384R1])
+    err2 := catch: sock2.handshake
+    expect (err2 is TlsAlertException)
+    expect-equals ALERT-BAD-CERTIFICATE (err2 as TlsAlertException).description
+    sock2.close
   finally:
     tls-server.close
     srv-task.cancel

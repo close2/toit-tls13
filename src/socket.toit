@@ -64,6 +64,7 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
 
   handshake-completed_/bool := false
   eof-before-handshake_/bool := false
+  peer-closed-cleanly_/bool := false
   closed_/bool := false
   write-closed_/bool := false
 
@@ -125,7 +126,7 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
 
   /** Whether the peer cleanly terminated the stream with TLS `close_notify`. */
   received-close-notify -> bool:
-    return record-reader_ != null and record-reader_.is-peer-closed
+    return peer-closed-cleanly_ or (record-reader_ != null and record-reader_.is-peer-closed)
 
   /**
   Explicitly completes the TLS 1.3 handshake if it has not completed yet.
@@ -213,8 +214,9 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
         throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected content type $rec.content-type")
     finally: | is-exception exception |
       if is-exception:
-        if exception is TlsAlertException and not (exception as TlsAlertException).from-peer:
-          send-fatal-alert_ (exception as TlsAlertException).description
+        exc := exception.value
+        if exc is TlsAlertException and not (exc as TlsAlertException).from-peer:
+          send-fatal-alert_ (exc as TlsAlertException).description
         critical-do --no-respect-deadline:
           close-resources_
 
@@ -258,7 +260,7 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
           handshake-frag-buffer_ = combined[cursor..].copy
           return
         parsed := parse-new-session-ticket combined[cursor + 4 .. cursor + 4 + body-len]
-        if new-session-ticket-handler_ and resumption-master-secret_:
+        if parsed.lifetime-s > 0 and new-session-ticket-handler_ and resumption-master-secret_:
           psk := key-schedule_.derive-resumption-psk
               --resumption-master-secret=resumption-master-secret_
               --ticket-nonce=parsed.nonce
@@ -280,10 +282,15 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     if req == 1 and not write-closed_ and not closed_:
       write-mutex_.do:
         if not write-closed_ and not closed_:
-          flush-corked-locked_
-          ku := build-key-update --request-update=false
-          write-encrypted-checked_ ku 0 ku.size --content-type=RECORD-TYPE-HANDSHAKE
-          rotate-write-keys-locked_
+          try:
+            flush-corked-locked_
+            ku := build-key-update --request-update=false
+            write-encrypted-checked_ ku 0 ku.size --content-type=RECORD-TYPE-HANDSHAKE
+            rotate-write-keys-locked_
+          finally: | is-exception _ |
+            if is-exception:
+              critical-do --no-respect-deadline:
+                close-resources_
 
   /** Deprecated. Use $(out).write. */
   write data/io.Data from/int=0 to/int=data.byte-size -> int:
@@ -295,22 +302,27 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     if to == from: return 0
     write-mutex_.do:
       if closed_ or write-closed_: throw "CONNECTION_CLOSED"
-      if corked_:
-        if not cork-buf_:
-          cork-buf_ = ByteArray CORK-SIZE_
-        pos := from
-        while pos < to:
-          space := CORK-SIZE_ - cork-len_
-          take := min space (to - pos)
-          data.write-to-byte-array cork-buf_ --at=cork-len_ pos (pos + take)
-          cork-len_ += take
-          pos += take
-          if cork-len_ == CORK-SIZE_:
-            write-encrypted-checked_ cork-buf_ 0 cork-len_
-            cork-len_ = 0
-        return to - from
-      flush-corked-locked_
-      return write-encrypted-checked_ data from to
+      try:
+        if corked_:
+          if not cork-buf_:
+            cork-buf_ = ByteArray CORK-SIZE_
+          pos := from
+          while pos < to:
+            space := CORK-SIZE_ - cork-len_
+            take := min space (to - pos)
+            data.write-to-byte-array cork-buf_ --at=cork-len_ pos (pos + take)
+            cork-len_ += take
+            pos += take
+            if cork-len_ == CORK-SIZE_:
+              write-encrypted-checked_ cork-buf_ 0 cork-len_
+              cork-len_ = 0
+          return to - from
+        flush-corked-locked_
+        return write-encrypted-checked_ data from to
+      finally: | is-exception _ |
+        if is-exception:
+          critical-do --no-respect-deadline:
+            close-resources_
     return 0
 
   flush-corked-locked_ -> none:
@@ -370,7 +382,9 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
   send-fatal-alert_ description/int -> none:
     if closed_ or write-closed_ or not record-writer_: return
     catch:
-      record-writer_.write-alert ALERT-LEVEL-FATAL description
+      write-mutex_.do:
+        if not closed_ and not write-closed_ and record-writer_:
+          record-writer_.write-alert ALERT-LEVEL-FATAL description
 
   close-silent_ -> none:
     critical-do --no-respect-deadline:
@@ -393,6 +407,7 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
       record-writer_.close
       record-writer_ = null
     if record-reader_:
+      if record-reader_.is-peer-closed: peer-closed-cleanly_ = true
       record-reader_.close
       record-reader_ = null
     if read-secret_:
@@ -428,7 +443,12 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     if handshake-completed_ and record-writer_ and record-writer_.is-encrypted and not write-closed_ and not closed_:
       write-mutex_.do:
         if not write-closed_ and not closed_:
-          flush-corked-locked_
+          try:
+            flush-corked-locked_
+          finally: | is-exception _ |
+            if is-exception:
+              critical-do --no-respect-deadline:
+                close-resources_
     raw-socket_.no-delay = true
 
   mtu -> int:

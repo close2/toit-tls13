@@ -67,6 +67,7 @@ MAX-SNI-HOST-LEN ::= 255
 MAX-ALPN-PROTO-LEN ::= 255
 MAX-RETAINED-PSK-CANDIDATES ::= 2
 MAX-NEW-SESSION-TICKET-SIZE ::= 8192
+MAX-SESSION-TICKET-LIFETIME-S ::= 604_800
 MAX-SERVER-HELLO-SIZE ::= 8192
 MAX-ENCRYPTED-EXTENSIONS-SIZE ::= 4096
 MAX-CERTIFICATE-REQUEST-SIZE ::= 4096
@@ -1109,9 +1110,8 @@ parse-certificate-message-body reader/HandshakeReader end-offset/int -> List:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateEntry DER length")
       certs.add (reader.read-bytes der-len)
       ext-len := reader.big-endian.read-uint16
-      if reader.processed + ext-len > end-offset:
-        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateEntry extensions")
-      reader.skip ext-len
+      if ext-len != 0:
+        throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unsolicited CertificateEntry extension")
   if err:
     throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated Certificate message")
   reader.sync-transcript
@@ -1145,11 +1145,14 @@ verify-server-certificate-verify
 
   verified := false
   if scheme == SIGNATURE-ECDSA-SECP256R1-SHA256:
-    verified = verify-ecdsa-cert-verify_ leaf-spki-der signed-msg sig EcKey.SHA-256
+    verified = (spki-matches-ec-prefix_ leaf-spki-der SPKI-P256-PREFIX 91) and
+        (verify-ecdsa-cert-verify_ leaf-spki-der signed-msg sig EcKey.SHA-256)
   else if scheme == SIGNATURE-ECDSA-P384-SHA384_:
-    verified = verify-ecdsa-cert-verify_ leaf-spki-der signed-msg sig EcKey.SHA-384
+    verified = (spki-matches-ec-prefix_ leaf-spki-der SPKI-P384-PREFIX 120) and
+        (verify-ecdsa-cert-verify_ leaf-spki-der signed-msg sig EcKey.SHA-384)
   else if scheme == SIGNATURE-ECDSA-P521-SHA512_:
-    verified = verify-ecdsa-cert-verify_ leaf-spki-der signed-msg sig EcKey.SHA-512
+    verified = (spki-matches-ec-prefix_ leaf-spki-der SPKI-P521-PREFIX 158) and
+        (verify-ecdsa-cert-verify_ leaf-spki-der signed-msg sig EcKey.SHA-512)
   else if scheme == SIGNATURE-RSA-PSS-RSAE-SHA256:
     verified = verify-rsa-pss leaf-spki-der signed-msg sig --hash-bits=256
   else if scheme == SIGNATURE-RSA-PSS-RSAE-SHA384:
@@ -1161,6 +1164,11 @@ verify-server-certificate-verify
 
   if not verified:
     throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "Server CertificateVerify signature invalid")
+
+spki-matches-ec-prefix_ spki-der/ByteArray prefix/ByteArray expected-size/int -> bool:
+  if spki-der.size != expected-size: return false
+  if spki-der[..prefix.size] != prefix: return false
+  return spki-der[prefix.size] == 0x04
 
 verify-ecdsa-cert-verify_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
   ok := false
