@@ -10,7 +10,7 @@ import net
 import .alert
 import .certificate show parse-pem-certificates
 import .constant-time show constant-time-equals
-import .rsa-pss show DerReader verify-rsa-pss
+import .rsa-pss show DerReader RsaPublicKey parse-rsassa-pss-params verify-rsa-pss
 
 /** Signature OIDs supported in X.509 certificate chains. */
 OID-ECDSA-SHA256_ ::= #[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
@@ -21,18 +21,20 @@ OID-RSA-SHA256_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
 OID-RSA-SHA384_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c]
 OID-RSA-SHA512_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d]
 OID-RSASSA-PSS-SIG_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
-OID-MGF1_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]
 
-/** Hash OIDs for RSASSA-PSS parameters. */
-OID-SHA256_ ::= #[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
-OID-SHA384_ ::= #[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
-OID-SHA512_ ::= #[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+/** SPKI EC curve OIDs supported in X.509 certificate chains. */
+OID-EC-PUBLIC-KEY_ ::= #[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+OID-SECP256R1_ ::= #[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+OID-SECP384R1_ ::= #[0x2b, 0x81, 0x04, 0x00, 0x22]
+OID-SECP521R1_ ::= #[0x2b, 0x81, 0x04, 0x00, 0x23]
+DER-NULL_ ::= #[0x05, 0x00]
 
 /** X.509 extension and attribute OIDs. */
 OID-AT-COMMON-NAME_ ::= #[0x55, 0x04, 0x03]
 OID-EXT-KEY-USAGE_ ::= #[0x55, 0x1d, 0x0f]
 OID-EXT-SUBJECT-ALT-NAME_ ::= #[0x55, 0x1d, 0x11]
 OID-EXT-BASIC-CONSTRAINTS_ ::= #[0x55, 0x1d, 0x13]
+OID-EXT-NAME-CONSTRAINTS_ ::= #[0x55, 0x1d, 0x1e]
 OID-EXT-EXT-KEY-USAGE_ ::= #[0x55, 0x1d, 0x25]
 OID-EXT-AUTH-KEY-ID_ ::= #[0x55, 0x1d, 0x23]
 OID-EXT-SUBJ-KEY-ID_ ::= #[0x55, 0x1d, 0x0e]
@@ -42,10 +44,9 @@ OID-EXT-AIA_ ::= #[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01]
 OID-EXT-SCT_ ::= #[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02]
 
 OID-KP-SERVER-AUTH_ ::= #[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
-OID-ANY-EKU_ ::= #[0x55, 0x1d, 0x25, 0x00]
 
 /** Reasonable threshold below which an ESP32 without RTC/NTP has an unsynchronized clock. */
-MIN-VALID-RTC-EPOCH-S_ ::= 1700000000  // ~2023-11-14
+MIN-VALID-RTC-EPOCH-S_ ::= 1765000000  // ~2025-12-06
 
 /** Maximum X.509 certificates allowed in a server Certificate chain. */
 MAX-CERT-CHAIN-LENGTH ::= 8
@@ -180,6 +181,7 @@ class ParsedX509Certificate:
     not-before := parse-asn1-time_ val-seq
     not-after := parse-asn1-time_ val-seq
     if val-seq.has-more: throw "Trailing bytes in validity"
+    if not-before > not-after: throw "Invalid X.509 validity range"
 
     // subject Name
     subject-dn-der := tbs.read-raw-tlv 0x30
@@ -247,8 +249,10 @@ class ParsedX509Certificate:
         parse-ext-key-usage_ val-bytes parsed
       else if oid == OID-EXT-SUBJECT-ALT-NAME_:
         parse-san_ val-bytes parsed
+      else if oid == OID-EXT-NAME-CONSTRAINTS_:
+        throw (TlsAlertException.fatal ALERT-UNSUPPORTED-CERTIFICATE "NameConstraints X.509 extension not supported")
       else if critical:
-        // Reject unknown critical extensions (including NameConstraints 2.5.29.30).
+        // Reject unknown critical extensions.
         throw (TlsAlertException.fatal ALERT-UNSUPPORTED-CERTIFICATE "Unsupported critical X.509 extension")
 
   static parse-basic-constraints_ val-bytes/ByteArray parsed/ParsedX509Certificate -> none:
@@ -272,35 +276,44 @@ class ParsedX509Certificate:
     r := DerReader val-bytes
     raw := r.read-value 0x03
     if r.has-more or raw.size < 2: throw "Invalid KeyUsage"
+    unused-bits := raw[0]
+    if unused-bits > 7: throw "Invalid KeyUsage unused bits"
+    if (raw[raw.size - 1] & ((1 << unused-bits) - 1)) != 0:
+      throw "Invalid KeyUsage non-zero padding bits"
     parsed.has-key-usage = true
     byte0 := raw[1]
+    used-bits-in-byte0 := raw.size == 2 ? (8 - unused-bits) : 8
     // ASN.1 BIT STRING big-endian bit numbering: bit 0 = 0x80 (digitalSignature), bit 5 = 0x04 (keyCertSign).
-    parsed.ku-digital-signature = (byte0 & 0x80) != 0
-    parsed.ku-key-cert-sign = (byte0 & 0x04) != 0
+    parsed.ku-digital-signature = used-bits-in-byte0 >= 1 and (byte0 & 0x80) != 0
+    parsed.ku-key-cert-sign = used-bits-in-byte0 >= 6 and (byte0 & 0x04) != 0
 
   static parse-ext-key-usage_ val-bytes/ByteArray parsed/ParsedX509Certificate -> none:
     r := DerReader val-bytes
     seq := r.read-child 0x30
-    if r.has-more: throw "Trailing bytes in ExtKeyUsage"
+    if r.has-more or not seq.has-more: throw "Invalid ExtKeyUsage"
     parsed.has-ext-key-usage = true
     while seq.has-more:
       oid := seq.read-oid
-      if oid == OID-KP-SERVER-AUTH_ or oid == OID-ANY-EKU_:
+      if oid == OID-KP-SERVER-AUTH_:
         parsed.eku-server-auth = true
 
   static parse-san_ val-bytes/ByteArray parsed/ParsedX509Certificate -> none:
     r := DerReader val-bytes
     seq := r.read-child 0x30
-    if r.has-more: throw "Trailing bytes in SAN"
+    if r.has-more or not seq.has-more: throw "Invalid SAN"
     while seq.has-more:
       tag := seq.peek-tag
       if tag == 0x82:
         name := seq.read-value 0x82
-        parsed.dns-names.add name.to-string-non-throwing
+        if name.is-empty: throw "Empty dNSName SAN"
+        name.do: | b |
+          if b == 0 or b > 0x7f: throw "Non-ASCII dNSName SAN"
+        parsed.dns-names.add name.to-string
       else if tag == 0x87:
         ip-bytes := seq.read-value 0x87
-        if ip-bytes.size == 4 or ip-bytes.size == 16:
-          parsed.ip-addresses.add ip-bytes
+        if ip-bytes.size != 4 and ip-bytes.size != 16:
+          throw "Invalid iPAddress SAN length"
+        parsed.ip-addresses.add ip-bytes
       else:
         seq.read-tlv
 
@@ -353,7 +366,15 @@ parse-2digits_ b/ByteArray offset/int -> int:
   return d0 * 10 + d1
 
 civil-to-epoch-s_ year/int month/int day/int hh/int mm/int ss/int -> int:
-  if month < 1 or month > 12 or day < 1 or day > 31 or hh > 23 or mm > 59 or ss > 60:
+  if month < 1 or month > 12 or hh > 23 or mm > 59 or ss > 59:
+    throw "Out-of-range calendar time"
+  max-day := 31
+  if month == 4 or month == 6 or month == 9 or month == 11:
+    max-day = 30
+  else if month == 2:
+    is-leap := (year % 4 == 0) and (year % 100 != 0 or year % 400 == 0)
+    max-day = is-leap ? 29 : 28
+  if day < 1 or day > max-day:
     throw "Out-of-range calendar time"
   y := month <= 2 ? year - 1 : year
   era := y >= 0 ? (y / 400) : ((y - 399) / 400)
@@ -369,16 +390,22 @@ Verifies $child's X.509 signature using $issuer-spki-der.
 verify-x509-signature child/ParsedX509Certificate issuer-spki-der/ByteArray -> bool:
   oid := child.sig-alg-oid
   if oid == OID-ECDSA-SHA256_:
+    if child.sig-alg-params != null: return false
     return verify-ecdsa-spki_ issuer-spki-der child.tbs-der child.signature-bytes EcKey.SHA-256
   if oid == OID-ECDSA-SHA384_:
+    if child.sig-alg-params != null: return false
     return verify-ecdsa-spki_ issuer-spki-der child.tbs-der child.signature-bytes EcKey.SHA-384
   if oid == OID-ECDSA-SHA512_:
+    if child.sig-alg-params != null: return false
     return verify-ecdsa-spki_ issuer-spki-der child.tbs-der child.signature-bytes EcKey.SHA-512
   if oid == OID-RSA-SHA256_:
+    if child.sig-alg-params != DER-NULL_: return false
     return verify-rsa-pkcs1-spki_ issuer-spki-der child.tbs-der child.signature-bytes RsaKey.SHA-256
   if oid == OID-RSA-SHA384_:
+    if child.sig-alg-params != DER-NULL_: return false
     return verify-rsa-pkcs1-spki_ issuer-spki-der child.tbs-der child.signature-bytes RsaKey.SHA-384
   if oid == OID-RSA-SHA512_:
+    if child.sig-alg-params != DER-NULL_: return false
     return verify-rsa-pkcs1-spki_ issuer-spki-der child.tbs-der child.signature-bytes RsaKey.SHA-512
   if oid == OID-RSASSA-PSS-SIG_:
     return verify-x509-rsa-pss_ child issuer-spki-der
@@ -387,11 +414,30 @@ verify-x509-signature child/ParsedX509Certificate issuer-spki-der/ByteArray -> b
 verify-ecdsa-spki_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
   ok := false
   catch:
+    root := DerReader spki-der
+    seq := root.read-child 0x30
+    if root.has-more: throw "TRAILING"
+    alg := seq.read-child 0x30
+    if alg.read-oid != OID-EC-PUBLIC-KEY_: throw "NOT_EC"
+    curve-oid := alg.read-oid
+    if alg.has-more: throw "TRAILING"
+    point := seq.read-bit-string-bytes
+    if seq.has-more or point.is-empty: throw "TRAILING"
+    valid-point := false
+    if curve-oid == OID-SECP256R1_:
+      valid-point = (point[0] == 0x04 and point.size == 65) or ((point[0] == 0x02 or point[0] == 0x03) and point.size == 33)
+    else if curve-oid == OID-SECP384R1_:
+      valid-point = (point[0] == 0x04 and point.size == 97) or ((point[0] == 0x02 or point[0] == 0x03) and point.size == 49)
+    else if curve-oid == OID-SECP521R1_:
+      valid-point = (point[0] == 0x04 and point.size == 133) or ((point[0] == 0x02 or point[0] == 0x03) and point.size == 67)
+    if not valid-point: throw "UNSUPPORTED_EC_CURVE"
     pub := EcKey.parse-public spki-der
     ok = pub.verify message signature --hash=hash-id
   return ok
 
 verify-rsa-pkcs1-spki_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
+  if not (RsaPublicKey.from-spki spki-der --allow-pss-spki=false):
+    return false
   ok := false
   catch:
     pub := RsaKey.parse-public spki-der
@@ -399,61 +445,13 @@ verify-rsa-pkcs1-spki_ spki-der/ByteArray message/ByteArray signature/ByteArray 
   return ok
 
 verify-x509-rsa-pss_ child/ParsedX509Certificate issuer-spki-der/ByteArray -> bool:
-  hash-bits/int? := null
-  salt-len/int := 20
-  ok := true
-  catch:
-    if child.sig-alg-params:
-      r := DerReader child.sig-alg-params
-      seq := r.read-child 0x30
-      if r.has-more: throw "Trailing"
-
-      mgf1-hash-bits := -1
-      // [0] hashAlgorithm
-      if seq.has-more and seq.peek-tag == 0xa0:
-        w0 := seq.read-child 0xa0
-        ha-seq := w0.read-child 0x30
-        ha-oid := ha-seq.read-oid
-        hash-bits = pss-hash-oid-to-bits_ ha-oid
-        if hash-bits < 0: throw "UNSUPPORTED_HASH"
-        if w0.has-more: throw "Trailing"
-      // [1] maskGenAlgorithm
-      if seq.has-more and seq.peek-tag == 0xa1:
-        w1 := seq.read-child 0xa1
-        mgf-seq := w1.read-child 0x30
-        mgf-oid := mgf-seq.read-oid
-        if mgf-oid != OID-MGF1_: throw "UNSUPPORTED_MGF"
-        mgf-ha := mgf-seq.read-child 0x30
-        mgf1-hash-bits = pss-hash-oid-to-bits_ mgf-ha.read-oid
-        if mgf-seq.has-more or w1.has-more: throw "Trailing"
-      // [2] saltLength
-      if seq.has-more and seq.peek-tag == 0xa2:
-        w2 := seq.read-child 0xa2
-        sb := w2.read-integer-bytes
-        if w2.has-more or sb.size > 2: throw "Invalid saltLength"
-        salt-len = 0
-        sb.do: salt-len = (salt-len << 8) | it
-      // [3] trailerField
-      if seq.has-more and seq.peek-tag == 0xa3:
-        w3 := seq.read-child 0xa3
-        tb := w3.read-integer-bytes
-        if w3.has-more or tb.size != 1 or tb[0] != 1: throw "Invalid trailerField"
-      if seq.has-more: throw "Trailing"
-
-      if hash-bits == null or mgf1-hash-bits != hash-bits:
-        ok = false
-    else:
-      ok = false
-  if not ok or hash-bits == null: return false
+  if not child.sig-alg-params: return false
+  pss := parse-rsassa-pss-params child.sig-alg-params
+  if not pss: return false
   return verify-rsa-pss issuer-spki-der child.tbs-der child.signature-bytes
-      --hash-bits=(hash-bits as int)
-      --salt-length=salt-len
-
-pss-hash-oid-to-bits_ oid/ByteArray -> int:
-  if oid == OID-SHA256_: return 256
-  if oid == OID-SHA384_: return 384
-  if oid == OID-SHA512_: return 512
-  return -1
+      --hash-bits=(pss[0] as int)
+      --salt-length=(pss[1] as int)
+      --allow-pss-spki=true
 
 /**
 Verifies a server X.509 certificate chain (leaf first), validates identity against
@@ -467,6 +465,8 @@ verify-certificate-chain
     --spki-pins/List=[]
     --now-epoch-s/int?=null
     --verify-time/bool=true
+    --allow-unsynced-clock/bool=false
+    --system-clock-s/int?=null
     --verify-hostname/bool=true -> ByteArray:
   if certs-der.is-empty:
     throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Server sent empty Certificate message")
@@ -474,15 +474,20 @@ verify-certificate-chain
     throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain exceeds limit")
 
   effective-now := now-epoch-s
+  unsynced-clock := false
   if verify-time and effective-now == null:
-    candidate := Time.now.s-since-epoch
+    candidate := system-clock-s != null ? system-clock-s : Time.now.s-since-epoch
     if candidate >= MIN-VALID-RTC-EPOCH-S_:
       effective-now = candidate
+    else if not allow-unsynced-clock:
+      throw (TlsAlertException.fatal ALERT-CERTIFICATE-EXPIRED "System clock unsynchronized")
+    else:
+      unsynced-clock = true
 
   parsed := List certs-der.size: ParsedX509Certificate.parse (certs-der[it] as ByteArray)
   leaf := parsed[0] as ParsedX509Certificate
 
-  check-validity_ leaf effective-now
+  check-validity_ leaf effective-now --unsynced-clock=unsynced-clock
   if leaf.has-key-usage and not leaf.ku-digital-signature:
     throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Leaf certificate missing digitalSignature keyUsage")
   if leaf.has-ext-key-usage and not leaf.eku-server-auth:
@@ -491,36 +496,47 @@ verify-certificate-chain
   if verify-hostname and not matches-hostname_ leaf server-name:
     throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Server certificate hostname mismatch for $server-name")
 
-  // Fast path: explicit SPKI pin match on leaf when no trust-roots are configured.
   pin-matched := spki-pins.is-empty or spki-matches-any_ leaf.spki-sha256 spki-pins
   if trust-roots.is-empty:
-    if not spki-pins.is-empty and pin-matched:
+    if spki-pins.is-empty:
+      throw (TlsAlertException.fatal ALERT-UNKNOWN-CA "No trust roots matched server certificate")
+    if pin-matched:
       return leaf.spki-der
+    // Verify chain up to an intermediate certificate whose SPKI matches a configured pin.
+    for depth := 0; depth + 1 < parsed.size; depth++:
+      child := parsed[depth] as ParsedX509Certificate
+      issuer := parsed[depth + 1] as ParsedX509Certificate
+      validate-intermediate-ca_ issuer depth effective-now --unsynced-clock=unsynced-clock
+      if child.issuer-dn-der != issuer.subject-dn-der:
+        throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain issuer/subject mismatch")
+      if not (verify-x509-signature child issuer.spki-der):
+        throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain signature verification failed")
+      if spki-matches-any_ issuer.spki-sha256 spki-pins:
+        return leaf.spki-der
     throw (TlsAlertException.fatal ALERT-UNKNOWN-CA "No trust roots matched server certificate")
 
   anchored := false
   for depth := 0; depth < parsed.size; depth++:
     child := parsed[depth] as ParsedX509Certificate
-    if not pin-matched and spki-matches-any_ child.spki-sha256 spki-pins:
-      pin-matched = true
-
     if depth > 0:
       // Intermediate CA checks for certs[depth] signing certs[depth - 1].
-      if child.version != 3 or not child.is-ca:
-        throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Intermediate certificate is not a v3 CA")
-      if child.has-key-usage and not child.ku-key-cert-sign:
-        throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Intermediate CA missing keyCertSign")
-      if child.path-len-constraint != null and (depth - 1) > child.path-len-constraint:
-        throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain exceeds pathLenConstraint")
-      check-validity_ child effective-now
+      validate-intermediate-ca_ child (depth - 1) effective-now --unsynced-clock=unsynced-clock
+
+    if not pin-matched and spki-matches-any_ child.spki-sha256 spki-pins:
+      pin-matched = true
 
     // Check if this certificate is itself a configured TrustAnchor (for intermediate/root pinning)
     // or is directly signed by a matching TrustAnchor.
     if depth > 0 and matches-trust-anchor_ child trust-roots:
       anchored = true
       break
-    if signed-by-trust-anchor_ child trust-roots:
+    matched-anchor := signed-by-trust-anchor_ child trust-roots
+    if matched-anchor:
       anchored = true
+      if not pin-matched:
+        h := Sha256
+        h.add matched-anchor.spki-der
+        pin-matched = spki-matches-any_ h.get spki-pins
       break
 
     if depth + 1 >= parsed.size:
@@ -538,10 +554,28 @@ verify-certificate-chain
 
   return leaf.spki-der
 
-check-validity_ cert/ParsedX509Certificate now-epoch-s/int? -> none:
-  if now-epoch-s == null: return
-  if now-epoch-s < cert.not-before-epoch-s or now-epoch-s > cert.not-after-epoch-s:
-    throw (TlsAlertException.fatal ALERT-CERTIFICATE-EXPIRED "Certificate expired or not yet valid")
+validate-intermediate-ca_
+    ca/ParsedX509Certificate
+    sub-ca-depth/int
+    now-epoch-s/int?
+    --unsynced-clock/bool=false -> none:
+  if ca.version != 3 or not ca.is-ca:
+    throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Intermediate certificate is not a v3 CA")
+  if ca.has-key-usage and not ca.ku-key-cert-sign:
+    throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Intermediate CA missing keyCertSign")
+  if ca.has-ext-key-usage and not ca.eku-server-auth:
+    throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Intermediate CA not permitted for serverAuth")
+  if ca.path-len-constraint != null and sub-ca-depth > ca.path-len-constraint:
+    throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain exceeds pathLenConstraint")
+  check-validity_ ca now-epoch-s --unsynced-clock=unsynced-clock
+
+check-validity_ cert/ParsedX509Certificate now-epoch-s/int? --unsynced-clock/bool=false -> none:
+  if now-epoch-s != null:
+    if now-epoch-s < cert.not-before-epoch-s or now-epoch-s > cert.not-after-epoch-s:
+      throw (TlsAlertException.fatal ALERT-CERTIFICATE-EXPIRED "Certificate expired or not yet valid")
+  else if unsynced-clock:
+    if cert.not-after-epoch-s < MIN-VALID-RTC-EPOCH-S_:
+      throw (TlsAlertException.fatal ALERT-CERTIFICATE-EXPIRED "Certificate expired before minimum valid epoch")
 
 matches-trust-anchor_ cert/ParsedX509Certificate trust-roots/List -> bool:
   trust-roots.do: | item |
@@ -550,13 +584,13 @@ matches-trust-anchor_ cert/ParsedX509Certificate trust-roots/List -> bool:
       return true
   return false
 
-signed-by-trust-anchor_ child/ParsedX509Certificate trust-roots/List -> bool:
+signed-by-trust-anchor_ child/ParsedX509Certificate trust-roots/List -> TrustAnchor?:
   trust-roots.do: | item |
     anchor := item as TrustAnchor
     if child.issuer-dn-der == anchor.subject-dn-der:
       if verify-x509-signature child anchor.spki-der:
-        return true
-  return false
+        return anchor
+  return null
 
 spki-matches-any_ digest/ByteArray pins/List -> bool:
   pins.do: | item |
@@ -579,16 +613,12 @@ matches-hostname_ leaf/ParsedX509Certificate server-name/string -> bool:
   host := server-name.to-ascii-lower
   if host.ends-with ".":
     host = host[..host.size - 1]
-  if host.is-empty: return false
-
-  if not leaf.dns-names.is-empty or not leaf.ip-addresses.is-empty:
-    leaf.dns-names.do: | item |
-      if match-dns-pattern_ (item as string).to-ascii-lower host:
-        return true
+  if host.is-empty or (host.contains "*") or (host.contains "\x00"):
     return false
 
-  if leaf.common-name:
-    return match-dns-pattern_ leaf.common-name.to-ascii-lower host
+  leaf.dns-names.do: | item |
+    if match-dns-pattern_ (item as string).to-ascii-lower host:
+      return true
   return false
 
 match-dns-pattern_ pattern/string host/string -> bool:

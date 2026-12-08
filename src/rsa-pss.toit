@@ -8,6 +8,78 @@ import .constant-time show constant-time-equals
 
 OID-RSA-ENCRYPTION_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
 OID-RSASSA-PSS_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
+OID-MGF1_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]
+OID-SHA256_ ::= #[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+OID-SHA384_ ::= #[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+OID-SHA512_ ::= #[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+DER-NULL_ ::= #[0x05, 0x00]
+
+pss-hash-oid-to-bits_ oid/ByteArray -> int:
+  if oid == OID-SHA256_: return 256
+  if oid == OID-SHA384_: return 384
+  if oid == OID-SHA512_: return 512
+  return -1
+
+/**
+Parses DER-encoded `RSASSA-PSS-params` (RFC 4055 Section 3.1).
+Returns `[hash-bits, salt-length]` or `null` on invalid/unsupported parameters.
+*/
+parse-rsassa-pss-params params-der/ByteArray -> List?:
+  hash-bits := -1
+  mgf1-hash-bits := -1
+  salt-len := 20
+  ok := true
+  err := catch:
+    r := DerReader params-der
+    seq := r.read-child 0x30
+    if r.has-more: throw "TRAILING"
+
+    // [0] hashAlgorithm
+    if seq.has-more and seq.peek-tag == 0xa0:
+      w0 := seq.read-child 0xa0
+      ha-seq := w0.read-child 0x30
+      ha-oid := ha-seq.read-oid
+      if ha-seq.has-more:
+        if ha-seq.read-raw-tlv != DER-NULL_ or ha-seq.has-more:
+          throw "INVALID_HASH_PARAMS"
+      hash-bits = pss-hash-oid-to-bits_ ha-oid
+      if hash-bits < 0: throw "UNSUPPORTED_HASH"
+      if w0.has-more: throw "TRAILING"
+
+    // [1] maskGenAlgorithm
+    if seq.has-more and seq.peek-tag == 0xa1:
+      w1 := seq.read-child 0xa1
+      mgf-seq := w1.read-child 0x30
+      mgf-oid := mgf-seq.read-oid
+      if mgf-oid != OID-MGF1_: throw "UNSUPPORTED_MGF"
+      mgf-ha := mgf-seq.read-child 0x30
+      mgf-ha-oid := mgf-ha.read-oid
+      if mgf-ha.has-more:
+        if mgf-ha.read-raw-tlv != DER-NULL_ or mgf-ha.has-more:
+          throw "INVALID_MGF_HASH_PARAMS"
+      mgf1-hash-bits = pss-hash-oid-to-bits_ mgf-ha-oid
+      if mgf1-hash-bits < 0: throw "UNSUPPORTED_MGF_HASH"
+      if mgf-seq.has-more or w1.has-more: throw "TRAILING"
+
+    // [2] saltLength
+    if seq.has-more and seq.peek-tag == 0xa2:
+      w2 := seq.read-child 0xa2
+      sb := w2.read-integer-bytes
+      if w2.has-more or sb.size > 2: throw "INVALID_SALT_LENGTH"
+      salt-len = 0
+      sb.do: salt-len = (salt-len << 8) | it
+
+    // [3] trailerField
+    if seq.has-more and seq.peek-tag == 0xa3:
+      w3 := seq.read-child 0xa3
+      tb := w3.read-integer-bytes
+      if w3.has-more or tb.size != 1 or tb[0] != 1: throw "INVALID_TRAILER_FIELD"
+
+    if seq.has-more: throw "TRAILING"
+    if hash-bits < 0 or mgf1-hash-bits != hash-bits:
+      ok = false
+  if err or not ok: return null
+  return [hash-bits, salt-len]
 
 /**
 Strict canonical definite-length ASN.1 DER cursor over an in-memory $ByteArray.
@@ -113,7 +185,11 @@ class RsaPublicKey:
       tmp >>= 1
     mod-bits = bit-len
 
-  static from-spki spki-der/ByteArray -> RsaPublicKey?:
+  static from-spki
+      spki-der/ByteArray
+      --allow-pss-spki/bool=false
+      --expected-hash-bits/int?=null
+      --expected-salt-length/int?=null -> RsaPublicKey?:
     rsa-key/RsaPublicKey? := null
     err := catch:
       root := DerReader spki-der
@@ -121,7 +197,20 @@ class RsaPublicKey:
       if root.has-more: throw "TRAILING"
       alg := seq.read-child 0x30
       oid := alg.read-oid
-      if oid != OID-RSA-ENCRYPTION_ and oid != OID-RSASSA-PSS_:
+      if oid == OID-RSA-ENCRYPTION_:
+        if alg.has-more:
+          if alg.read-raw-tlv != DER-NULL_ or alg.has-more:
+            throw "INVALID_RSA_PARAMS"
+      else if oid == OID-RSASSA-PSS_ and allow-pss-spki:
+        if alg.has-more:
+          params-raw := alg.read-raw-tlv 0x30
+          if alg.has-more: throw "TRAILING"
+          pss := parse-rsassa-pss-params params-raw
+          if not pss or expected-hash-bits == null or (pss[0] as int) != expected-hash-bits:
+            throw "RSA_PSS_PARAM_MISMATCH"
+          if expected-salt-length != null and (pss[1] as int) > expected-salt-length:
+            throw "RSA_PSS_SALT_TOO_SMALL"
+      else:
         throw "NOT_RSA"
       spki-bits := seq.read-bit-string-bytes
       if seq.has-more: throw "TRAILING"
@@ -133,14 +222,18 @@ class RsaPublicKey:
       e := pk-seq.read-integer-bytes
       if pk-seq.has-more: throw "TRAILING"
 
-      // Restrict to RSA-2048 .. RSA-4096 with odd modulus and odd e >= 3.
+      // Restrict to RSA-2048 .. RSA-4096 with odd modulus and odd e >= 3 (<= 33 bits).
       if n.size < 256 or n.size > 512: throw "RSA_UNSUPPORTED_SIZE"
       if (n[n.size - 1] & 1) == 0: throw "RSA_EVEN_MODULUS"
-      if e.is-empty or e.size > n.size: throw "RSA_INVALID_EXPONENT"
+      if e.is-empty or e.size > 5 or (e.size == 5 and e[0] > 1):
+        throw "RSA_EXPONENT_TOO_LARGE"
       if (e[e.size - 1] & 1) == 0: throw "RSA_EVEN_EXPONENT"
       if e.size == 1 and e[0] < 3: throw "RSA_EXPONENT_TOO_SMALL"
 
-      rsa-key = RsaPublicKey n e
+      candidate := RsaPublicKey n e
+      if candidate.mod-bits < 2048 or candidate.mod-bits > 4096:
+        throw "RSA_UNSUPPORTED_SIZE"
+      rsa-key = candidate
     if err: return null
     return rsa-key
 
@@ -155,18 +248,22 @@ verify-rsa-pss
     message/ByteArray
     signature/ByteArray
     --hash-bits/int
-    --salt-length/int?=null -> bool:
+    --salt-length/int?=null
+    --allow-pss-spki/bool=false -> bool:
+  h-len := hash-byte-length_ hash-bits
+  if h-len < 0: return false
+  s-len := salt-length != null ? salt-length : h-len
+  if s-len < 0: return false
+
   key := RsaPublicKey.from-spki spki-der
+      --allow-pss-spki=allow-pss-spki
+      --expected-hash-bits=hash-bits
+      --expected-salt-length=s-len
   if not key: return false
   if signature.size != key.modulus.size: return false
 
   // Verify 0 <= s < n before Montgomery reduction.
   if (compare-big-endian_ signature key.modulus) >= 0: return false
-
-  h-len := hash-byte-length_ hash-bits
-  if h-len < 0: return false
-  s-len := salt-length != null ? salt-length : h-len
-  if s-len < 0: return false
 
   em := rsa-mod-pow_ signature key.exponent key.modulus
   em-bits := key.mod-bits - 1
@@ -318,12 +415,20 @@ mont-pow-int_ base/List exp/int n/List n0-inv/int mont-one/List -> List:
 
 compute-r-mod-n_ n/List -> List:
   k := n.size
+  top-limb := n[k - 1] as int
+  if top-limb <= 0: throw "RSA_UNNORMALIZED_MODULUS"
+  top-bit := -1
+  tmp := top-limb
+  while tmp > 0:
+    top-bit++
+    tmp >>= 1
   cur := List k 0
-  // Set cur = 2^(16*k - 1) mod n, then double once mod n to get 2^(16*k) mod n.
-  cur[k - 1] = 0x8000
-  while (compare-limbs16_ cur n) >= 0:
+  cur[k - 1] = 1 << top-bit
+  if (compare-limbs16_ cur n) >= 0:
     sub-in-place_ cur n
-  return add-mod-limbs16_ cur cur n
+  (16 - top-bit).repeat:
+    cur = add-mod-limbs16_ cur cur n
+  return cur
 
 mont-inv16_ n0/int -> int:
   // Computes (-n0)^-1 mod 2^16 using Hensel lifting.
