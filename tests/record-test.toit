@@ -8,6 +8,7 @@ import monitor
 
 import ..src.alert
 import ..src.cipher-suite
+import ..src.constants
 import ..src.record
 
 class PipeReader_ extends io.CloseableReader:

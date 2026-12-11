@@ -90,6 +90,12 @@ class ApplicationSecrets:
       --.client-traffic-secret
       --.server-traffic-secret:
 
+  /** Zeroes all application secret buffers (use on error paths only). */
+  clear -> none:
+    master-secret.fill 0
+    client-traffic-secret.fill 0
+    server-traffic-secret.fill 0
+
 /**
 Accumulates transcript hashes across one or more candidate $CipherSuite hash sizes
 until suite selection finalizes the active $KeySchedule.
@@ -113,15 +119,20 @@ class TranscriptCollector_:
       out[size] = hasher.clone.get
     return out
 
-  take-hasher hash-size/int -> any:
-    return hashers_[hash-size]
+  /**
+  Returns the hasher for $hash-size and releases all other candidate hashers.
+  */
+  take-hasher hash-size/int -> crypto.Checksum:
+    hasher := hashers_[hash-size]
+    hashers_ = {:}
+    return hasher
 
 /**
 Role-agnostic TLS 1.3 transcript hash and key schedule (RFC 8446 Section 7.1).
 */
 class KeySchedule:
   suite/CipherSuite
-  hasher_/crypto.Checksum := ?
+  hasher_/crypto.Checksum? := ?
   empty-hash_/ByteArray
   zeros_/ByteArray
 
@@ -139,14 +150,28 @@ class KeySchedule:
 
   /** Feeds raw handshake message bytes into the running transcript hash. */
   add-transcript data/io.Data from/int=0 to/int=data.byte-size -> none:
-    hasher_.add data from to
+    transcript_.add data from to
+
+  /**
+  Releases the running transcript hasher once the handshake is complete.
+
+  Post-handshake derivations ($derive-next-application-secret and
+    $derive-resumption-psk) do not need the transcript.
+  */
+  drop-transcript -> none:
+    hasher_ = null
+
+  transcript_ -> crypto.Checksum:
+    h := hasher_
+    if not h: throw "TRANSCRIPT_DROPPED"
+    return h
 
   /**
   Returns `Transcript-Hash` of all bytes fed so far without mutating the
   running hasher state.
   */
   transcript-hash -> ByteArray:
-    return hasher_.clone.get
+    return transcript_.clone.get
 
   /** Returns `Hash("")` for $suite. */
   empty-hash -> ByteArray:
@@ -158,7 +183,7 @@ class KeySchedule:
   `Transcript-Hash(CH1 || HRR || ...) = Hash(#[254, 0, 0, Hash.len] || Hash(CH1) || HRR || ...)`.
   */
   replace-for-hello-retry-request -> none:
-    ch1-hash := hasher_.get
+    ch1-hash := transcript_.get
     hasher_ = suite.new-hasher
     header := #[254, 0, 0, suite.hash-size]
     hasher_.add header

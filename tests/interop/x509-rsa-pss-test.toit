@@ -68,6 +68,29 @@ test-rsa-pss tmp/string -> none:
       bad-msg[0] ^= 0x80
       expect-not (verify-rsa-pss spki-der bad-msg sig --hash-bits=hash-bits)
 
+      // Wrong signature lengths.
+      expect-not (verify-rsa-pss spki-der msg sig[..sig.size - 1] --hash-bits=hash-bits)
+      expect-not (verify-rsa-pss spki-der msg (sig + #[0x00]) --hash-bits=hash-bits)
+
+      // s >= n (all-0xff has the same byte length as n and is strictly > n).
+      expect-not (verify-rsa-pss spki-der msg (ByteArray sig.size: 0xff) --hash-bits=hash-bits)
+
+    // Structured salt-length mismatch: sign with saltlen=20 (SHA-256 has hLen=32).
+    pipe.backticks [
+      "openssl", "pkeyutl", "-sign", "-in", msg-path, "-inkey", priv,
+      "-rawin", "-digest", "sha256",
+      "-pkeyopt", "rsa_padding_mode:pss",
+      "-pkeyopt", "rsa_pss_saltlen:20",
+      "-out", sig-path,
+    ]
+    sig-s20 := file.read-contents sig-path
+    // Default TLS 1.3 verification requires saltlen == hLen (32) -> must reject.
+    expect-not (verify-rsa-pss spki-der msg sig-s20 --hash-bits=256)
+    // Explicit salt-length=20 accepts the same signature, proving only saltlen differed.
+    expect (verify-rsa-pss spki-der msg sig-s20 --hash-bits=256 --salt-length=20)
+    // Explicit wrong salt-length=16 rejects it.
+    expect-not (verify-rsa-pss spki-der msg sig-s20 --hash-bits=256 --salt-length=16)
+
 test-x509-chains tmp/string -> none:
   // Generate Root CA (RSA-4096), Intermediate CA (EC P-384), and Leaf (EC P-256).
   root-key := "$tmp/root.key"

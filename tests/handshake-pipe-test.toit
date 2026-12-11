@@ -13,9 +13,11 @@ import net
 import net.tcp
 
 import ..src.tls13
+import ..src.constants
 import ..src.handshake-codec
 import ..src.key-schedule
 import ..src.record
+import .test-helpers
 
 class PipeQueue_:
   chunks_/Deque := Deque
@@ -294,16 +296,9 @@ build-test-client-hello
 
   return msg.bytes
 
-/** Builds a minimal valid DER wrapper embedding $kp's real SubjectPublicKeyInfo. */
-make-spki-wrapped-cert kp/EcKeyPair -> ByteArray:
-  spki := kp.public-key.der
-  out := ByteArray (4 + spki.size)
-  out[0] = 0x30
-  out[1] = 0x81
-  out[2] = (spki.size >> 8) & 0xff
-  out[3] = spki.size & 0xff
-  out.replace 4 spki
-  return out
+/** Builds a real self-signed X.509 certificate for $kp. */
+make-cert kp/EcKeyPair -> ByteArray:
+  return make-test-certificate --subject-key=kp --dns-names=["test.local"]
 
 class TestServerHarness_:
   cert-kp/EcKeyPair
@@ -314,16 +309,18 @@ class TestServerHarness_:
   constructor
       --enable-resumption/bool=true
       --cipher-suites/List=[TLS-AES-256-GCM-SHA384]
-      --handshake-timeout/Duration=(Duration --s=10):
+      --handshake-timeout/Duration=(Duration --s=10)
+      --max-pending-handshakes/int=ServerConfig.DEFAULT-MAX-PENDING-HANDSHAKES:
     cert-kp = EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
-    cert-der := make-spki-wrapped-cert cert-kp
-    pem-cert := "-----BEGIN CERTIFICATE-----\n$(base64.encode cert-der)\n-----END CERTIFICATE-----\n"
+    cert-der := make-cert cert-kp
+    pem-cert := to-pem-certificate cert-der
     chain := CertificateChain.from-pem --pem-chain=pem-cert --private-key=cert-kp.private-key.to-pem
     config = ServerConfig
         --certificate=chain
         --cipher-suites=cipher-suites
         --enable-resumption=enable-resumption
         --handshake-timeout=handshake-timeout
+        --max-pending-handshakes=max-pending-handshakes
         --ephemeral-key-ttl=null
     raw-server = FakeServerSocket_
     tls-server = ServerSocket raw-server config
@@ -391,7 +388,7 @@ run-client-handshake
   rr.allow-ccs = true
 
   eph := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
-  eph-point := encode-p384-key-share eph
+  eph-point := (encode-ecdh-key-share GROUP-SECP384R1 eph)
   session-id := crypto.random --size=32
 
   binder-key/ByteArray? := null
@@ -453,7 +450,7 @@ run-client-handshake
   expect (sh-exts.contains EXT-KEY-SHARE)
   ks-ext := sh-exts[EXT-KEY-SHARE] as ByteArray
   server-point := ks-ext[4..]
-  shared := compute-p384-shared-secret eph.private-key server-point
+  shared := compute-ecdh-shared-secret GROUP-SECP384R1 eph.private-key server-point
 
   ks.add-transcript sh
   early := ks.derive-early-secret --psk=((sh-exts.contains EXT-PRE-SHARED-KEY) ? ticket-psk : null)
@@ -538,7 +535,7 @@ test-certificate-validation-p256-and-mismatch:
   // P-256 rejected.
   p256 := EcKeyPair.generate --curve=EcKey.CURVE-SECP256R1
   err := catch:
-    CertificateChain --certificates=[make-spki-wrapped-cert p256] --private-key=p256.private-key
+    CertificateChain --certificates=[make-cert p256] --private-key=p256.private-key
   expect-not-null err
   expect (err.stringify.contains "UNSUPPORTED_CERTIFICATE_CURVE")
 
@@ -546,7 +543,7 @@ test-certificate-validation-p256-and-mismatch:
   kp-a := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
   kp-b := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
   mismatch-err := catch:
-    CertificateChain --certificates=[make-spki-wrapped-cert kp-a] --private-key=kp-b.private-key
+    CertificateChain --certificates=[make-cert kp-a] --private-key=kp-b.private-key
   expect-not-null mismatch-err
   expect (mismatch-err.stringify.contains "CERTIFICATE_KEY_MISMATCH")
 
@@ -565,6 +562,8 @@ test-1rtt-key-update-resumption-and-corking:
     expect-equals "ping" server-sock.in.read-string
     server-sock.out.write "pong"
     expect-equals "after-key-update" server-sock.in.read-string
+    // R1: the KeyUpdate reply is deferred until our next application write.
+    server-sock.out.write "ku-ack"
 
     // S1: no-delay=false corks multiple small header writes into 1 TLS record.
     server-raw.recorded-writes.clear
@@ -593,6 +592,7 @@ test-1rtt-key-update-resumption-and-corking:
   res.writer.write-encrypted (build-key-update --request-update=true) --content-type=RECORD-TYPE-HANDSHAKE
   c-secret := res.key-schedule.derive-next-application-secret res.app-secrets.client-traffic-secret
   res.writer.set-write-keys (TrafficKeys.from-secret res.suite c-secret)
+  res.writer.write-encrypted "after-key-update".to-byte-array
 
   ku-rec := res.reader.read-encrypted
   expect-not-null ku-rec
@@ -600,8 +600,8 @@ test-1rtt-key-update-resumption-and-corking:
   expect-equals #[HS-KEY-UPDATE, 0, 0, 1, 0] ku-rec.read-all
   s-secret := res.key-schedule.derive-next-application-secret res.app-secrets.server-traffic-secret
   res.reader.set-read-keys (TrafficKeys.from-secret res.suite s-secret)
+  expect-equals "ku-ack" res.reader.read-encrypted.read-all.to-string
 
-  res.writer.write-encrypted "after-key-update".to-byte-array
   rec2 := res.reader.read-encrypted
   expect-not-null rec2
   expect (rec2.read-all.to-string.ends-with "pong2")
@@ -647,7 +647,7 @@ test-1rtt-key-update-resumption-and-corking:
   early3 := ks3.derive-early-secret --psk=res.psk
   bk3 := ks3.derive-binder-key early3
   bad-ch := build-test-client-hello
-      --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph3]]
+      --key-shares=[[GROUP-SECP384R1, (encode-ecdh-key-share GROUP-SECP384R1 eph3)]]
       --psk-ticket=res.ticket
       --psk-binder-key=bk3
       --corrupt-binder=true
@@ -770,7 +770,7 @@ test-h1-h2-h4-m3-hardening:
   ss-h1 := harness.tls-server.accept
   eph1 := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
   ch-many-exts := build-test-client-hello
-      --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph1]]
+      --key-shares=[[GROUP-SECP384R1, (encode-ecdh-key-share GROUP-SECP384R1 eph1)]]
       --extra-ext-count=65
   (RecordWriter (pair-h1[0] as MemorySocket_).out TLS-AES-256-GCM-SHA384).write-plaintext-handshake ch-many-exts
   err-h1 := catch: ss-h1.in.read
@@ -802,7 +802,7 @@ test-h1-h2-h4-m3-hardening:
   harness.raw-server.enqueue (pair-m3b[1] as MemorySocket_)
   ss-m3b := harness.tls-server.accept
   ch-psk-no-modes := build-test-client-hello
-      --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph1]]
+      --key-shares=[[GROUP-SECP384R1, (encode-ecdh-key-share GROUP-SECP384R1 eph1)]]
       --include-psk-modes-ext=false
       --psk-ticket=(ByteArray 78: 0x11)
       --psk-binder-key=(ByteArray 48: 0x22)
@@ -816,7 +816,7 @@ test-h1-h2-h4-m3-hardening:
   harness.raw-server.enqueue (pair-m3c[1] as MemorySocket_)
   ss-m3c := harness.tls-server.accept
   ch-bad-sni := build-test-client-hello
-      --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph1]]
+      --key-shares=[[GROUP-SECP384R1, (encode-ecdh-key-share GROUP-SECP384R1 eph1)]]
       --sni="bad host!"
   (RecordWriter (pair-m3c[0] as MemorySocket_).out TLS-AES-256-GCM-SHA384).write-plaintext-handshake ch-bad-sni
   err-m3c := catch: ss-m3c.in.read
@@ -953,7 +953,7 @@ test-security-audit-regressions:
     catch: ss-stall.in.read
     stall-task-done.set true
   eph-stall := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
-  ch-stall := build-test-client-hello --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph-stall]]
+  ch-stall := build-test-client-hello --key-shares=[[GROUP-SECP384R1, (encode-ecdh-key-share GROUP-SECP384R1 eph-stall)]]
   (RecordWriter c-stall.out TLS-AES-256-GCM-SHA384).write-plaintext-handshake ch-stall
   sleep --ms=20
 
@@ -1004,7 +1004,7 @@ test-security-audit-regressions:
       --session-id=sid-hrr
       --sni="second.local"
       --groups=[0x001d, GROUP-SECP384R1]
-      --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph-hrr]]
+      --key-shares=[[GROUP-SECP384R1, (encode-ecdh-key-share GROUP-SECP384R1 eph-hrr)]]
   rw-hrr.write-change-cipher-spec
   rw-hrr.write-plaintext-handshake ch2-sni
   caught-hrr-sni := hrr-sni-err.get
@@ -1029,13 +1029,13 @@ test-security-audit-regressions:
   rr-f := RecordReader c-frag.in suite
   rr-f.allow-ccs = true
   eph-f := EcKeyPair.generate --curve=EcKey.CURVE-SECP384R1
-  ch-f := build-test-client-hello --groups=[GROUP-SECP384R1] --key-shares=[[GROUP-SECP384R1, encode-p384-key-share eph-f]]
+  ch-f := build-test-client-hello --groups=[GROUP-SECP384R1] --key-shares=[[GROUP-SECP384R1, (encode-ecdh-key-share GROUP-SECP384R1 eph-f)]]
   ks-f.add-transcript ch-f
   rw-f.write-plaintext-handshake ch-f
   sh-f := read-plaintext-server-hello c-frag.in
   sh-f-exts := parse-server-hello-extensions sh-f
   server-pt-f := (sh-f-exts[EXT-KEY-SHARE] as ByteArray)[4..]
-  shared-f := compute-p384-shared-secret eph-f.private-key server-pt-f
+  shared-f := compute-ecdh-shared-secret GROUP-SECP384R1 eph-f.private-key server-pt-f
   ks-f.add-transcript sh-f
   hs-f := ks-f.derive-handshake-secrets
       --early-secret=(ks-f.derive-early-secret)
@@ -1083,7 +1083,7 @@ test-security-audit-regressions:
       cert-hs
   )
   hdr-c := parse-handshake-header hs-cert-r --expected-type=HS-CERTIFICATE
-  cert-ext-err := catch: parse-certificate-message-body hs-cert-r (hdr-c[2] as int)
+  cert-ext-err := catch: parse-certificate-message-body hs-cert-r hdr-c.end-offset
   expect (cert-ext-err is TlsAlertException)
   expect-equals ALERT-UNSUPPORTED-EXTENSION (cert-ext-err as TlsAlertException).description
 

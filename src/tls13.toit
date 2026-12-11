@@ -25,9 +25,6 @@ import .alert show
     TlsAlertException
 import .certificate show
     CertificateChain
-    SIGNATURE-ECDSA-SECP384R1-SHA384
-    SIGNATURE-ECDSA-SECP521R1-SHA512
-    parse-pem-certificates
 import .cipher-suite show
     AeadContext
     CipherSuite
@@ -38,14 +35,10 @@ import .client show
     ClientConfig
     ClientSessionTicket
     open-client-socket
-import .handshake-codec show
-    GROUP-SECP256R1
-    GROUP-SECP384R1
-    GROUP-SECP521R1
-    SIGNATURE-ECDSA-SECP256R1-SHA256
-    SIGNATURE-RSA-PSS-RSAE-SHA256
-    SIGNATURE-RSA-PSS-RSAE-SHA384
-    SIGNATURE-RSA-PSS-RSAE-SHA512
+// All protocol constants (groups, signature schemes, record limits, ...).
+import .constants
+import .der show
+    parse-pem-certificates
 import .rsa-pss show
     verify-rsa-pss
 import .server show

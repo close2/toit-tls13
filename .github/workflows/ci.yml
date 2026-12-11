@@ -23,5 +23,6 @@ jobs:
           toit tests/key-schedule-test.toit
           toit tests/record-test.toit
           toit tests/handshake-pipe-test.toit
+          toit tests/audit-regression-test.toit
           (cd tests/interop && toit x509-rsa-pss-test.toit)
           (cd tests/interop && toit client-handshake-test.toit)

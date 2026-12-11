@@ -10,6 +10,7 @@ import net.tcp
 import .alert
 import .cipher-suite
 import .client show ClientConfig open-client-socket
+import .constants
 import .handshake-codec
 import .key-schedule
 import .record
@@ -49,11 +50,20 @@ class HandshakeSession:
 TLS 1.3 socket implementing `net.tcp.Socket` over an underlying TCP socket.
 
 The TLS 1.3 handshake runs lazily on the first `in.read`/`out.write` (or eagerly
-via $handshake) so `ServerSocket.accept` never blocks on stalled clients.
-When `no-delay = false` is set, writes are coalesced up to 1024 bytes before
-encrypting a TLS record, preventing per-token HTTP header record fragmentation.
+  via $handshake) so `ServerSocket.accept` never blocks on stalled clients.
+
+When `no-delay = false` is set, writes are coalesced ("corked") up to 1024 bytes
+  before encrypting a TLS record, preventing per-token HTTP header record
+  fragmentation. Corked bytes are sent when the buffer fills, on `out.flush`
+  (or $flush), when `no-delay` is set to `true`, or on close. Unlike Nagle's
+  algorithm nothing flushes them on a timer, so call `out.flush` after the last
+  write of a message.
+
+`close`, `out.close` and fatal alerts are best effort: if the peer stopped
+  reading, the `close_notify` or alert write is abandoned after
+  $ALERT-WRITE-TIMEOUT and the TCP socket is closed anyway.
 */
-class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implements tcp.Socket:
+class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   static CORK-SIZE_ ::= 1024
 
   raw-socket_/tcp.Socket
@@ -89,6 +99,13 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
   cork-buf_/ByteArray? := null
   cork-len_/int := 0
 
+  out_/TlsWriter_? := null
+  // Set while a task holds $write-mutex_, so the reader task can avoid blocking on it.
+  write-busy_/bool := false
+  // Set by the reader when the peer sent KeyUpdate(update_requested); the reply is
+  // sent under $write-mutex_ before our next application data record.
+  pending-key-update_/bool := false
+
   /**
   Creates a TLS 1.3 socket wrapping $raw-socket_ with a custom $handshake-runner_
   taking `(raw-socket allow-empty-eof)` and returning $HandshakeSession?
@@ -123,6 +140,18 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
   /** Whether this connection resumed a previous session via PSK. */
   session-resumed -> bool:
     return session-resumed_
+
+  /**
+  Writer for outgoing application data.
+
+  Its `flush` sends any corked bytes (see the class documentation).
+  */
+  out -> io.CloseableWriter:
+    if not out_: out_ = TlsWriter_ this
+    return out_
+
+  mark-writer-closed_ -> none:
+    if out_: out_.mark-closed_
 
   /** Whether the peer cleanly terminated the stream with TLS `close_notify`. */
   received-close-notify -> bool:
@@ -237,7 +266,7 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
         if avail < 4:
           handshake-frag-buffer_ = combined[cursor..].copy
           return
-        body-len := (combined[cursor + 1] << 16) | (combined[cursor + 2] << 8) | combined[cursor + 3]
+        body-len := io.BIG-ENDIAN.uint24 combined (cursor + 1)
         if body-len != 1:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid KeyUpdate length $body-len")
         if avail < 5:
@@ -253,7 +282,7 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
         if avail < 4:
           handshake-frag-buffer_ = combined[cursor..].copy
           return
-        body-len := (combined[cursor + 1] << 16) | (combined[cursor + 2] << 8) | combined[cursor + 3]
+        body-len := io.BIG-ENDIAN.uint24 combined (cursor + 1)
         if body-len > MAX-NEW-SESSION-TICKET-SIZE:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "NewSessionTicket exceeds maximum size $body-len")
         if avail < 4 + body-len:
@@ -280,17 +309,10 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     record-reader_.set-read-keys (TrafficKeys.from-secret suite_ read-secret_)
 
     if req == 1 and not write-closed_ and not closed_:
-      write-mutex_.do:
-        if not write-closed_ and not closed_:
-          try:
-            flush-corked-locked_
-            ku := build-key-update --request-update=false
-            write-encrypted-checked_ ku 0 ku.size --content-type=RECORD-TYPE-HANDSHAKE
-            rotate-write-keys-locked_
-          finally: | is-exception _ |
-            if is-exception:
-              critical-do --no-respect-deadline:
-                close-resources_
+      // RFC 8446 Section 4.6.3: reply before our next application data. The
+      // reader task never takes the write mutex, so a stalled writer cannot
+      // freeze the receive path.
+      pending-key-update_ = true
 
   /** Deprecated. Use $(out).write. */
   write data/io.Data from/int=0 to/int=data.byte-size -> int:
@@ -299,8 +321,9 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
   try-write_ data/io.Data from/int to/int -> int:
     if closed_ or write-closed_: throw "CONNECTION_CLOSED"
     ensure-handshake_ --allow-empty-eof=false
+    if eof-before-handshake_ or closed_ or write-closed_: throw "CONNECTION_CLOSED"
     if to == from: return 0
-    write-mutex_.do:
+    with-write-lock_:
       if closed_ or write-closed_: throw "CONNECTION_CLOSED"
       try:
         if corked_:
@@ -323,7 +346,32 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
         if is-exception:
           critical-do --no-respect-deadline:
             close-resources_
-    return 0
+    unreachable
+
+  /**
+  Sends any bytes buffered while corked (`no-delay = false`) as a TLS record.
+
+  Called by `out.flush`. Does nothing before the handshake or when nothing is buffered.
+  */
+  flush -> none:
+    if closed_ or write-closed_ or not handshake-completed_ or cork-len_ == 0: return
+    with-write-lock_:
+      if closed_ or write-closed_ or not record-writer_: return
+      try:
+        flush-corked-locked_
+      finally: | is-exception _ |
+        if is-exception:
+          critical-do --no-respect-deadline:
+            close-resources_
+
+  with-write-lock_ [block]:
+    write-mutex_.do:
+      write-busy_ = true
+      try:
+        return block.call
+      finally:
+        write-busy_ = false
+    unreachable
 
   flush-corked-locked_ -> none:
     if cork-len_ > 0 and cork-buf_:
@@ -336,7 +384,9 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
       from/int
       to/int
       --content-type/int=RECORD-TYPE-APPLICATION-DATA -> int:
-    if record-writer_.needs-key-update:
+    if record-writer_.needs-key-update or (pending-key-update_ and content-type == RECORD-TYPE-APPLICATION-DATA):
+      // Our own KeyUpdate(update_not_requested) also answers a pending peer request.
+      pending-key-update_ = false
       ku := build-key-update --request-update=false
       record-writer_.write-encrypted ku --content-type=RECORD-TYPE-HANDSHAKE
       rotate-write-keys-locked_
@@ -357,34 +407,50 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
 
   close-writer_ -> none:
     if write-closed_: return
-    write-closed_ = true
     if handshake-completed_ and record-writer_ and record-writer_.is-encrypted and not closed_:
-      catch:
-        write-mutex_.do:
-          flush-corked-locked_
-          record-writer_.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+      send-close-notify_
+    write-closed_ = true
     catch: raw-socket_.out.close
 
   close -> none:
     if closed_: return
-    closed_ = true
     try:
       if handshake-completed_ and record-writer_ and record-writer_.is-encrypted and not write-closed_:
-        write-closed_ = true
-        catch:
-          write-mutex_.do:
-            flush-corked-locked_
-            record-writer_.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+        send-close-notify_
     finally:
+      closed_ = true
+      write-closed_ = true
       critical-do --no-respect-deadline:
         close-resources_
 
-  send-fatal-alert_ description/int -> none:
-    if closed_ or write-closed_ or not record-writer_: return
+  /**
+  Flushes corked bytes and sends `close_notify`, giving up after
+    $ALERT-WRITE-TIMEOUT (including the wait for a writer that is blocked
+    because the peer stopped reading).
+  */
+  send-close-notify_ -> none:
     catch:
-      write-mutex_.do:
-        if not closed_ and not write-closed_ and record-writer_:
-          record-writer_.write-alert ALERT-LEVEL-FATAL description
+      with-timeout ALERT-WRITE-TIMEOUT:
+        with-write-lock_:
+          if not write-closed_ and not closed_ and record-writer_:
+            write-closed_ = true
+            flush-corked-locked_
+            record-writer_.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+    write-closed_ = true
+
+  /**
+  Sends a fatal alert from the reader task. Skipped when another task holds the
+    write lock (the connection is torn down right after anyway), so the reader
+    never waits for a blocked writer; the write itself is bounded by
+    $ALERT-WRITE-TIMEOUT.
+  */
+  send-fatal-alert_ description/int -> none:
+    if closed_ or write-closed_ or not record-writer_ or write-busy_: return
+    catch:
+      with-timeout ALERT-WRITE-TIMEOUT:
+        with-write-lock_:
+          if not closed_ and not write-closed_ and record-writer_:
+            record-writer_.write-alert ALERT-LEVEL-FATAL description
 
   close-silent_ -> none:
     critical-do --no-respect-deadline:
@@ -396,6 +462,7 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     write-closed_ = true
     corked_ = false
     cork-len_ = 0
+    pending-key-update_ = false
     if cork-buf_:
       cork-buf_.fill 0
       cork-buf_ = null
@@ -441,8 +508,8 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
       return
     corked_ = false
     if handshake-completed_ and record-writer_ and record-writer_.is-encrypted and not write-closed_ and not closed_:
-      write-mutex_.do:
-        if not write-closed_ and not closed_:
+      with-write-lock_:
+        if not write-closed_ and not closed_ and record-writer_:
           try:
             flush-corked-locked_
           finally: | is-exception _ |
@@ -459,3 +526,19 @@ class Socket extends Object with io.CloseableInMixin io.CloseableOutMixin implem
     out.replace 0 a
     out.replace a.size b
     return out
+
+
+/** `out` writer of a TLS $Socket whose $flush sends corked bytes. */
+class TlsWriter_ extends io.CloseableWriter:
+  socket_/Socket
+
+  constructor .socket_:
+
+  try-write_ data/io.Data from/int to/int -> int:
+    return socket_.try-write_ data from to
+
+  flush -> none:
+    socket_.flush
+
+  close_ -> none:
+    socket_.close-writer_

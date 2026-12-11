@@ -8,26 +8,10 @@ import crypto.sha show Sha256
 import net
 
 import .alert
-import .certificate show parse-pem-certificates
 import .constant-time show constant-time-equals
-import .rsa-pss show DerReader RsaPublicKey parse-rsassa-pss-params verify-rsa-pss
-
-/** Signature OIDs supported in X.509 certificate chains. */
-OID-ECDSA-SHA256_ ::= #[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
-OID-ECDSA-SHA384_ ::= #[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]
-OID-ECDSA-SHA512_ ::= #[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04]
-
-OID-RSA-SHA256_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
-OID-RSA-SHA384_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c]
-OID-RSA-SHA512_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d]
-OID-RSASSA-PSS-SIG_ ::= #[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
-
-/** SPKI EC curve OIDs supported in X.509 certificate chains. */
-OID-EC-PUBLIC-KEY_ ::= #[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
-OID-SECP256R1_ ::= #[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
-OID-SECP384R1_ ::= #[0x2b, 0x81, 0x04, 0x00, 0x22]
-OID-SECP521R1_ ::= #[0x2b, 0x81, 0x04, 0x00, 0x23]
-DER-NULL_ ::= #[0x05, 0x00]
+import .constants
+import .der
+import .rsa-pss show RsaPublicKey parse-rsassa-pss-params verify-rsa-pss
 
 /** X.509 extension and attribute OIDs. */
 OID-AT-COMMON-NAME_ ::= #[0x55, 0x04, 0x03]
@@ -47,9 +31,6 @@ OID-KP-SERVER-AUTH_ ::= #[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
 
 /** Reasonable threshold below which an ESP32 without RTC/NTP has an unsynchronized clock. */
 MIN-VALID-RTC-EPOCH-S_ ::= 1765000000  // ~2025-12-06
-
-/** Maximum X.509 certificates allowed in a server Certificate chain. */
-MAX-CERT-CHAIN-LENGTH ::= 8
 
 /**
 Compact X.509 trust anchor storing only the CA's canonical DER `subject` DN and
@@ -130,7 +111,7 @@ class ParsedX509Certificate:
   /** Parses a DER-encoded X.509 certificate, throwing `TlsAlertException` on syntax errors. */
   static parse cert-der/ByteArray -> ParsedX509Certificate:
     cert/ParsedX509Certificate? := null
-    err := catch --unwind=(: it is TlsAlertException):
+    err := catch --unwind=(: it is TlsAlertException or is-unrecoverable-error it):
       cert = parse-der_ cert-der
     if err or not cert:
       throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Invalid X.509 certificate ($err)")
@@ -142,8 +123,8 @@ class ParsedX509Certificate:
     if root.has-more: throw "Trailing bytes after Certificate"
 
     tbs-tlv := outer.read-tlv 0x30
-    tbs-der := cert-der[(tbs-tlv[3] as int)..(tbs-tlv[4] as int)]
-    tbs := DerReader cert-der --from=(tbs-tlv[1] as int) --to=(tbs-tlv[2] as int)
+    tbs-der := cert-der[tbs-tlv.tlv-from..tbs-tlv.value-to]
+    tbs := DerReader cert-der --from=tbs-tlv.value-from --to=tbs-tlv.value-to
 
     outer-alg-raw := outer.read-raw-tlv 0x30
     sig-alg-reader := DerReader outer-alg-raw
@@ -166,7 +147,7 @@ class ParsedX509Certificate:
         throw "Unsupported X.509 version $version"
 
     // serialNumber
-    tbs.read-tlv 0x02
+    tbs.skip 0x02
 
     // inner signature AlgorithmIdentifier must match outer signatureAlgorithm byte-for-byte.
     inner-alg-raw := tbs.read-raw-tlv 0x30
@@ -193,10 +174,10 @@ class ParsedX509Certificate:
     // Skip optional issuerUniqueID [1] and subjectUniqueID [2].
     if tbs.has-more and tbs.peek-tag == 0x81:
       if version == 1: throw "issuerUniqueID invalid in v1"
-      tbs.read-tlv 0x81
+      tbs.skip 0x81
     if tbs.has-more and tbs.peek-tag == 0x82:
       if version == 1: throw "subjectUniqueID invalid in v1"
-      tbs.read-tlv 0x82
+      tbs.skip 0x82
 
     parsed := ParsedX509Certificate.internal_
         --tbs-der=tbs-der
@@ -315,11 +296,11 @@ class ParsedX509Certificate:
           throw "Invalid iPAddress SAN length"
         parsed.ip-addresses.add ip-bytes
       else:
-        seq.read-tlv
+        seq.skip
 
 parse-common-name_ name-der/ByteArray -> string?:
   cn/string? := null
-  catch:
+  catch --unwind=(: is-unrecoverable-error it):
     r := DerReader name-der
     seq := r.read-child 0x30
     while seq.has-more:
@@ -389,46 +370,46 @@ Verifies $child's X.509 signature using $issuer-spki-der.
 */
 verify-x509-signature child/ParsedX509Certificate issuer-spki-der/ByteArray -> bool:
   oid := child.sig-alg-oid
-  if oid == OID-ECDSA-SHA256_:
+  if oid == OID-ECDSA-SHA256:
     if child.sig-alg-params != null: return false
     return verify-ecdsa-spki_ issuer-spki-der child.tbs-der child.signature-bytes EcKey.SHA-256
-  if oid == OID-ECDSA-SHA384_:
+  if oid == OID-ECDSA-SHA384:
     if child.sig-alg-params != null: return false
     return verify-ecdsa-spki_ issuer-spki-der child.tbs-der child.signature-bytes EcKey.SHA-384
-  if oid == OID-ECDSA-SHA512_:
+  if oid == OID-ECDSA-SHA512:
     if child.sig-alg-params != null: return false
     return verify-ecdsa-spki_ issuer-spki-der child.tbs-der child.signature-bytes EcKey.SHA-512
-  if oid == OID-RSA-SHA256_:
-    if child.sig-alg-params != DER-NULL_: return false
+  if oid == OID-RSA-SHA256:
+    if child.sig-alg-params != DER-NULL: return false
     return verify-rsa-pkcs1-spki_ issuer-spki-der child.tbs-der child.signature-bytes RsaKey.SHA-256
-  if oid == OID-RSA-SHA384_:
-    if child.sig-alg-params != DER-NULL_: return false
+  if oid == OID-RSA-SHA384:
+    if child.sig-alg-params != DER-NULL: return false
     return verify-rsa-pkcs1-spki_ issuer-spki-der child.tbs-der child.signature-bytes RsaKey.SHA-384
-  if oid == OID-RSA-SHA512_:
-    if child.sig-alg-params != DER-NULL_: return false
+  if oid == OID-RSA-SHA512:
+    if child.sig-alg-params != DER-NULL: return false
     return verify-rsa-pkcs1-spki_ issuer-spki-der child.tbs-der child.signature-bytes RsaKey.SHA-512
-  if oid == OID-RSASSA-PSS-SIG_:
+  if oid == OID-RSASSA-PSS:
     return verify-x509-rsa-pss_ child issuer-spki-der
   return false
 
 verify-ecdsa-spki_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
   ok := false
-  catch:
+  catch --unwind=(: is-unrecoverable-error it):
     root := DerReader spki-der
     seq := root.read-child 0x30
     if root.has-more: throw "TRAILING"
     alg := seq.read-child 0x30
-    if alg.read-oid != OID-EC-PUBLIC-KEY_: throw "NOT_EC"
+    if alg.read-oid != OID-EC-PUBLIC-KEY: throw "NOT_EC"
     curve-oid := alg.read-oid
     if alg.has-more: throw "TRAILING"
     point := seq.read-bit-string-bytes
     if seq.has-more or point.is-empty: throw "TRAILING"
     valid-point := false
-    if curve-oid == OID-SECP256R1_:
+    if curve-oid == OID-SECP256R1:
       valid-point = (point[0] == 0x04 and point.size == 65) or ((point[0] == 0x02 or point[0] == 0x03) and point.size == 33)
-    else if curve-oid == OID-SECP384R1_:
+    else if curve-oid == OID-SECP384R1:
       valid-point = (point[0] == 0x04 and point.size == 97) or ((point[0] == 0x02 or point[0] == 0x03) and point.size == 49)
-    else if curve-oid == OID-SECP521R1_:
+    else if curve-oid == OID-SECP521R1:
       valid-point = (point[0] == 0x04 and point.size == 133) or ((point[0] == 0x02 or point[0] == 0x03) and point.size == 67)
     if not valid-point: throw "UNSUPPORTED_EC_CURVE"
     pub := EcKey.parse-public spki-der
@@ -439,7 +420,7 @@ verify-rsa-pkcs1-spki_ spki-der/ByteArray message/ByteArray signature/ByteArray 
   if not (RsaPublicKey.from-spki spki-der --allow-pss-spki=false):
     return false
   ok := false
-  catch:
+  catch --unwind=(: is-unrecoverable-error it):
     pub := RsaKey.parse-public spki-der
     ok = pub.verify message signature --hash=hash-id
   return ok
@@ -449,14 +430,25 @@ verify-x509-rsa-pss_ child/ParsedX509Certificate issuer-spki-der/ByteArray -> bo
   pss := parse-rsassa-pss-params child.sig-alg-params
   if not pss: return false
   return verify-rsa-pss issuer-spki-der child.tbs-der child.signature-bytes
-      --hash-bits=(pss[0] as int)
-      --salt-length=(pss[1] as int)
+      --hash-bits=pss.hash-bits
+      --salt-length=pss.salt-length
       --allow-pss-spki=true
 
 /**
 Verifies a server X.509 certificate chain (leaf first), validates identity against
-$server-name, enforces CA constraints and validity periods, and returns the leaf's
-DER `SubjectPublicKeyInfo`.
+  $server-name, enforces CA constraints and validity periods, and returns the leaf's
+  DER `SubjectPublicKeyInfo`.
+
+Certificates are parsed lazily while walking the chain, so extra certificates
+  after the trust anchor (for example cross-signed roots) are never parsed.
+
+When $trust-roots is empty, $spki-pins alone authenticate the server ("pins
+  only"): the chain must contain the leaf, or a correctly signed CA certificate,
+  whose SHA-256 SPKI digest matches a pin. When $trust-roots is non-empty, the
+  chain must be anchored and, if $spki-pins is non-empty, one certificate of the
+  verified chain or the matched trust anchor must also match a pin.
+
+Each pin must be a 32-byte SHA-256 digest of a DER `SubjectPublicKeyInfo`.
 */
 verify-certificate-chain
     certs-der/List
@@ -472,6 +464,7 @@ verify-certificate-chain
     throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Server sent empty Certificate message")
   if certs-der.size > MAX-CERT-CHAIN-LENGTH:
     throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain exceeds limit")
+  validate-spki-pins spki-pins
 
   effective-now := now-epoch-s
   unsynced-clock := false
@@ -484,8 +477,8 @@ verify-certificate-chain
     else:
       unsynced-clock = true
 
-  parsed := List certs-der.size: ParsedX509Certificate.parse (certs-der[it] as ByteArray)
-  leaf := parsed[0] as ParsedX509Certificate
+  chain := LazyChain_ certs-der
+  leaf := chain[0]
 
   check-validity_ leaf effective-now --unsynced-clock=unsynced-clock
   if leaf.has-key-usage and not leaf.ku-digital-signature:
@@ -502,10 +495,10 @@ verify-certificate-chain
       throw (TlsAlertException.fatal ALERT-UNKNOWN-CA "No trust roots matched server certificate")
     if pin-matched:
       return leaf.spki-der
-    // Verify chain up to an intermediate certificate whose SPKI matches a configured pin.
-    for depth := 0; depth + 1 < parsed.size; depth++:
-      child := parsed[depth] as ParsedX509Certificate
-      issuer := parsed[depth + 1] as ParsedX509Certificate
+    // Verify chain up to a CA certificate whose SPKI matches a configured pin.
+    for depth := 0; depth + 1 < chain.size; depth++:
+      child := chain[depth]
+      issuer := chain[depth + 1]
       validate-intermediate-ca_ issuer depth effective-now --unsynced-clock=unsynced-clock
       if child.issuer-dn-der != issuer.subject-dn-der:
         throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain issuer/subject mismatch")
@@ -516,8 +509,8 @@ verify-certificate-chain
     throw (TlsAlertException.fatal ALERT-UNKNOWN-CA "No trust roots matched server certificate")
 
   anchored := false
-  for depth := 0; depth < parsed.size; depth++:
-    child := parsed[depth] as ParsedX509Certificate
+  for depth := 0; depth < chain.size; depth++:
+    child := chain[depth]
     if depth > 0:
       // Intermediate CA checks for certs[depth] signing certs[depth - 1].
       validate-intermediate-ca_ child (depth - 1) effective-now --unsynced-clock=unsynced-clock
@@ -539,9 +532,9 @@ verify-certificate-chain
         pin-matched = spki-matches-any_ h.get spki-pins
       break
 
-    if depth + 1 >= parsed.size:
+    if depth + 1 >= chain.size:
       break
-    issuer := parsed[depth + 1] as ParsedX509Certificate
+    issuer := chain[depth + 1]
     if child.issuer-dn-der != issuer.subject-dn-der:
       throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain issuer/subject mismatch")
     if not (verify-x509-signature child issuer.spki-der):
@@ -553,6 +546,34 @@ verify-certificate-chain
     throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain did not match any configured SPKI pin")
 
   return leaf.spki-der
+
+/**
+Checks that every entry of $pins is a 32-byte SHA-256 digest.
+
+Throws `"INVALID_ARGUMENT: ..."` otherwise.
+*/
+validate-spki-pins pins/List -> none:
+  pins.do: | pin |
+    if pin is not ByteArray or (pin as ByteArray).size != 32:
+      throw "INVALID_ARGUMENT: spki-pins entries must be 32-byte SHA-256 digests"
+
+/** Parses certificates of a chain on first access only. */
+class LazyChain_:
+  ders_/List
+  parsed_/List
+
+  constructor .ders_:
+    parsed_ = List ders_.size
+
+  size -> int:
+    return ders_.size
+
+  operator [] index/int -> ParsedX509Certificate:
+    cert := parsed_[index]
+    if not cert:
+      cert = ParsedX509Certificate.parse (ders_[index] as ByteArray)
+      parsed_[index] = cert
+    return cert as ParsedX509Certificate
 
 validate-intermediate-ca_
     ca/ParsedX509Certificate
@@ -601,13 +622,11 @@ spki-matches-any_ digest/ByteArray pins/List -> bool:
 matches-hostname_ leaf/ParsedX509Certificate server-name/string -> bool:
   if server-name.is-empty: return false
 
-  // Check if server-name is an IP literal.
-  parsed-ip/net.IpAddress? := null
-  catch: parsed-ip = net.IpAddress.parse server-name
-  if parsed-ip:
-    target-bytes := parsed-ip.to-byte-array
+  // IP literals (IPv4 dotted quad or IPv6, optionally in brackets) only match iPAddress SANs.
+  target-ip := parse-ip-literal server-name
+  if target-ip:
     leaf.ip-addresses.do: | item |
-      if (item as ByteArray) == target-bytes: return true
+      if (item as ByteArray) == target-ip: return true
     return false
 
   host := server-name.to-ascii-lower
@@ -620,6 +639,60 @@ matches-hostname_ leaf/ParsedX509Certificate server-name/string -> bool:
     if match-dns-pattern_ (item as string).to-ascii-lower host:
       return true
   return false
+
+/**
+Parses an IPv4 (dotted quad) or IPv6 (RFC 4291 text form, optionally enclosed
+  in brackets) literal into its 4- or 16-byte network representation.
+
+Returns `null` if $text is not an IP literal (for example a DNS host name).
+*/
+parse-ip-literal text/string -> ByteArray?:
+  if text.is-empty: return null
+  if net.IpAddress.is-valid text --accept-ipv4 --no-accept-ipv6:
+    return (net.IpAddress.parse text).to-byte-array
+  candidate := text
+  if candidate.size >= 2 and candidate[0] == '[' and candidate[candidate.size - 1] == ']':
+    candidate = candidate[1..candidate.size - 1]
+  if not candidate.contains ":": return null
+  return parse-ipv6_ candidate
+
+parse-ipv6_ text/string -> ByteArray?:
+  // Optional embedded IPv4 tail (for example `::ffff:192.0.2.1`).
+  tail-v4/ByteArray? := null
+  last-colon := text.index-of --last ":"
+  if last-colon < 0: return null
+  if text[last-colon + 1..].contains ".":
+    v4 := text[last-colon + 1..]
+    if not net.IpAddress.is-valid v4: return null
+    tail-v4 = (net.IpAddress.parse v4).to-byte-array
+    text = text[..last-colon + 1] + "0:0"
+  if not net.IpAddress.is-valid text --no-accept-ipv4 --accept-ipv6: return null
+
+  double := text.index-of "::"
+  if double >= 0 and (text.index-of "::" (double + 1)) >= 0: return null
+  head-groups := []
+  tail-groups := []
+  if double >= 0:
+    head-text := text[..double]
+    tail-text := text[double + 2..]
+    if not head-text.is-empty: head-groups = head-text.split ":"
+    if not tail-text.is-empty: tail-groups = tail-text.split ":"
+    if head-groups.size + tail-groups.size > 7: return null
+  else:
+    head-groups = text.split ":"
+    if head-groups.size != 8: return null
+
+  out := ByteArray 16
+  write-group := : | index/int group/string |
+    if group.is-empty or group.size > 4: return null
+    value := int.parse group --radix=16 --if-error=(: return null)
+    out[index * 2] = value >> 8
+    out[index * 2 + 1] = value & 0xff
+  head-groups.size.repeat: write-group.call it head-groups[it]
+  tail-start := 8 - tail-groups.size
+  tail-groups.size.repeat: write-group.call (tail-start + it) tail-groups[it]
+  if tail-v4: out.replace 12 tail-v4
+  return out
 
 match-dns-pattern_ pattern/string host/string -> bool:
   if pattern.is-empty or pattern.contains "\x00": return false

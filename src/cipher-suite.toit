@@ -46,7 +46,10 @@ class AesGcmContext_ implements AeadContext:
     return aead_.verify verification-tag
 
   encrypt plaintext/io.Data --authenticated-data/io.Data="" -> ByteArray:
-    return aead_.encrypt plaintext --authenticated-data=authenticated-data
+    try:
+      return aead_.encrypt plaintext --authenticated-data=authenticated-data
+    finally:
+      aead_.close
 
   decrypt ciphertext/ByteArray --authenticated-data/io.Data="" -> ByteArray:
     try:
@@ -75,7 +78,10 @@ class ChaCha20Poly1305Context_ implements AeadContext:
     return aead_.verify verification-tag
 
   encrypt plaintext/io.Data --authenticated-data/io.Data="" -> ByteArray:
-    return aead_.encrypt plaintext --authenticated-data=authenticated-data
+    try:
+      return aead_.encrypt plaintext --authenticated-data=authenticated-data
+    finally:
+      aead_.close
 
   decrypt ciphertext/ByteArray --authenticated-data/io.Data="" -> ByteArray:
     try:

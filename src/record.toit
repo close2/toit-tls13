@@ -7,40 +7,27 @@ import io show BIG-ENDIAN
 
 import .alert
 import .cipher-suite
+import .constants
 import .key-schedule
 
-/** TLS record outer content types. */
-RECORD-TYPE-CHANGE-CIPHER-SPEC ::= 20
-RECORD-TYPE-ALERT ::= 21
-RECORD-TYPE-HANDSHAKE ::= 22
-RECORD-TYPE-APPLICATION-DATA ::= 23
-
-/** TLS legacy record protocol versions accepted in plaintext ClientHello headers. */
-LEGACY-VERSION-TLS10 ::= 0x0301
-LEGACY-VERSION-TLS12 ::= 0x0303
-
-/** Maximum TLS 1.3 record plaintext length (RFC 8446 Section 5.1). */
-MAX-PLAINTEXT-SIZE ::= 16384
-/** Maximum TLS 1.3 AEAD ciphertext payload length (`2^14 + 256`, RFC 8446 Section 5.2). */
-MAX-CIPHERTEXT-SIZE ::= 16384 + 256
-/** Default outgoing plaintext chunk per TLS record on embedded targets. */
-DEFAULT-WRITE-RECORD-SIZE ::= 2048
 /** Chunk size per `Aead_.add` call to keep transient heap small. */
 AEAD-CHUNK-SIZE_ ::= 512
-/** 5-byte TLS record header size. */
-RECORD-HEADER-SIZE ::= 5
-
-/** AES-GCM per-key record threshold before triggering automatic `KeyUpdate` (RFC 8446 Section 5.5). */
-AEAD-KEY-UPDATE-THRESHOLD ::= 1 << 24
-/** Hard AES-GCM per-key sequence cap (`< 2^24.5`, RFC 8446 Section 5.5). */
-AEAD-HARD-SEQUENCE-LIMIT ::= 23_700_000
-
 /** Maximum dummy ChangeCipherSpec records permitted during a handshake. */
 MAX-CCS-RECORDS_ ::= 2
 /** Maximum consecutive non-payload control records permitted before aborting. */
 MAX-CONTROL-RECORDS_ ::= 16
 /** Handshake flight coalescing buffer size. */
 HS-CORK-SIZE_ ::= 1024
+/** Padding slack tolerated on top of a negotiated RFC 6066 `max_fragment_length`. */
+MFL-PADDING-SLACK_ ::= 256
+
+/**
+Returns the plaintext size in bytes for an RFC 6066 `max_fragment_length` $code
+  (`1` = 512, `2` = 1024, `3` = 2048, `4` = 4096), or `null` for invalid codes.
+*/
+max-fragment-length-bytes code/int -> int?:
+  if 1 <= code <= 4: return 1 << (8 + code)
+  return null
 
 /**
 Per-direction AEAD key, IV, and 64-bit record sequence number (RFC 8446 Section 5.3).
@@ -53,7 +40,6 @@ class TrafficKeys:
   constructor --key/ByteArray --iv/ByteArray:
     key_ = key
     iv_ = iv
-    add-finalizer this:: this.clear
 
   static from-secret suite/CipherSuite traffic-secret/ByteArray -> TrafficKeys:
     derived := (KeySchedule suite).derive-traffic-keys traffic-secret
@@ -83,7 +69,6 @@ class TrafficKeys:
 
   /** Zeroes and drops references to key material so GC can reclaim it. */
   clear -> none:
-    remove-finalizer this
     if key_:
       key_.fill 0
       key_ = null
@@ -139,6 +124,10 @@ class RecordWriter:
 
   hs-cork-buf_/ByteArray? := null
   hs-cork-len_/int := 0
+
+  // Reusable per-connection buffer holding one complete encrypted record
+  // (header + ciphertext + tag), so each record is a single `writer_.write`.
+  wire-buf_/ByteArray? := null
 
   constructor .writer_ .suite_ --max-plaintext-size/int=DEFAULT-WRITE-RECORD-SIZE:
     max-plaintext-size_ = clamp-record-size_ max-plaintext-size
@@ -245,42 +234,45 @@ class RecordWriter:
     List.chunk-up from to max-plaintext-size_: | r-from r-to r-len |
       inner-len := r-len + 1
       wire-len := inner-len + suite_.tag-size
-      header := #[RECORD-TYPE-APPLICATION-DATA, 3, 3, (wire-len >> 8) & 0xff, wire-len & 0xff]
+      total := RECORD-HEADER-SIZE + wire-len
+      if not wire-buf_ or wire-buf_.size < total:
+        wire-buf_ = ByteArray (RECORD-HEADER-SIZE + max-plaintext-size_ + 1 + suite_.tag-size)
+      wire := wire-buf_
+      wire[0] = RECORD-TYPE-APPLICATION-DATA
+      BIG-ENDIAN.put-uint16 wire 1 LEGACY-VERSION-TLS12
+      BIG-ENDIAN.put-uint16 wire 3 wire-len
       nonce := keys.next-nonce
       encryptor := suite_.new-encryptor keys.key nonce
       try:
-        encryptor.start --authenticated-data=header
-        first := true
+        encryptor.start --authenticated-data=wire[..RECORD-HEADER-SIZE]
+        offset := RECORD-HEADER-SIZE
         List.chunk-up r-from r-to AEAD-CHUNK-SIZE_: | c-from c-to c-len |
-          is-first := first
-          first = false
           is-last := c-to == r-to
-
-          // Copy into a fresh disposable ByteArray because Aead_.add retains
-          // and mutates the passed buffer internally.
+          // Aead_.add consumes (and later reuses) the passed buffer, so give
+          // it a disposable chunk rather than a view of the wire buffer.
           chunk := ByteArray (is-last ? c-len + 1 : c-len)
           data.write-to-byte-array chunk --at=0 c-from c-to
           if is-last: chunk[c-len] = content-type
-
           ct := encryptor.add chunk
+          wire.replace offset ct
+          offset += ct.size
           if is-last:
             tail := encryptor.finish
-            wire-chunk := is-first
-                ? (join-three_ header ct tail)
-                : (join-two_ ct tail)
-            writer_.write wire-chunk
+            wire.replace offset tail
+            offset += tail.size
           else:
-            if is-first:
-              writer_.write (join-two_ header ct)
-            else if ct.size > 0:
-              writer_.write ct
             yield
+        if offset != total: throw "INTERNAL_ERROR: AEAD output size mismatch"
       finally:
         encryptor.close
+      writer_.write wire 0 total
     return to - from
 
-  /** Clears retained traffic keys and any handshake cork buffer. */
+  /** Clears retained traffic keys, the wire buffer, and any handshake cork buffer. */
   close -> none:
+    if wire-buf_:
+      wire-buf_.fill 0
+      wire-buf_ = null
     if hs-cork-buf_:
       hs-cork-buf_.fill 0
       hs-cork-buf_ = null
@@ -306,6 +298,7 @@ class RecordReader:
   allow-plaintext-alerts/bool := false
   require-close-notify/bool := true
   local-record-size-limit_/int? := null
+  local-max-fragment-length_/int? := null
 
   plaintext-hs-remaining_/int := 0
   peer-closed_/bool := false
@@ -326,6 +319,13 @@ class RecordReader:
   /** Enforces RFC 8449 `record_size_limit` on decrypted incoming records. */
   set-local-record-size-limit limit/int -> none:
     local-record-size-limit_ = limit
+
+  /**
+  Enforces a negotiated RFC 6066 `max_fragment_length` of $size plaintext bytes
+    (excluding the inner content type and padding) on incoming records.
+  */
+  set-local-max-fragment-length size/int -> none:
+    local-max-fragment-length_ = size
 
   /** Returns `true` if the peer sent `close_notify`. */
   is-peer-closed -> bool:
@@ -448,14 +448,16 @@ class RecordReader:
 
       if record-type != RECORD-TYPE-APPLICATION-DATA:
         throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted record, got $record-type")
-      if version != LEGACY-VERSION-TLS12:
-        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid TLS 1.3 outer record version")
+      // RFC 8446 Section 5.1: legacy_record_version MUST be ignored for all
+      // records other than an initial ClientHello. It is authenticated as AAD.
       if wire-len < suite_.tag-size + 1:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Encrypted record shorter than tag + content type")
       if wire-len > MAX-CIPHERTEXT-SIZE:
         throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Encrypted record exceeds 2^14 + 256")
       if local-record-size-limit_ and wire-len > local-record-size-limit_ + suite_.tag-size:
         throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Encrypted record exceeds local record_size_limit")
+      if local-max-fragment-length_ and wire-len > local-max-fragment-length_ + 1 + MFL-PADDING-SLACK_ + suite_.tag-size:
+        throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Encrypted record exceeds max_fragment_length")
 
       ciphertext-len := wire-len - suite_.tag-size
       nonce := keys.next-nonce
@@ -494,6 +496,11 @@ class RecordReader:
         throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Record exceeds local record_size_limit")
 
       inner-type := strip-inner-type-and-padding_ slices
+      if local-max-fragment-length_:
+        content-size := 0
+        slices.do: content-size += (it as ByteArray).size
+        if content-size > local-max-fragment-length_:
+          throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Record exceeds max_fragment_length")
       if inner-type == RECORD-TYPE-ALERT:
         alert-payload := join-slices_ slices
         if alert-payload.size != 2:
@@ -556,19 +563,6 @@ class RecordReader:
           return b
     throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Record has no inner content type")
 
-join-two_ a/ByteArray b/ByteArray -> ByteArray:
-  out := ByteArray (a.size + b.size)
-  out.replace 0 a
-  out.replace a.size b
-  return out
-
-join-three_ a/ByteArray b/ByteArray c/ByteArray -> ByteArray:
-  out := ByteArray (a.size + b.size + c.size)
-  out.replace 0 a
-  out.replace a.size b
-  out.replace (a.size + b.size) c
-  return out
-
 join-slices_ slices/List -> ByteArray:
   total := 0
   slices.do: total += (it as ByteArray).size
@@ -579,3 +573,15 @@ join-slices_ slices/List -> ByteArray:
     out.replace offset b
     offset += b.size
   return out
+
+/** Deadline for best-effort alert writes (`close_notify` and fatal alerts). */
+ALERT-WRITE-TIMEOUT ::= Duration --s=2
+
+/**
+Writes an alert via $writer, giving up silently after $ALERT-WRITE-TIMEOUT or
+  on any write error (for example when the peer stopped reading).
+*/
+write-alert-best-effort writer/RecordWriter level/int description/int -> none:
+  catch:
+    with-timeout ALERT-WRITE-TIMEOUT:
+      writer.write-alert level description
