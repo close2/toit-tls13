@@ -42,6 +42,8 @@ AEAD-HARD-SEQUENCE-LIMIT ::= 23_700_000
 // ---------------------------------------------------------------------------
 // Handshake (RFC 8446 Section 4).
 
+/** Handshake message type `hello_request` (TLS 1.2 only). */
+HS-HELLO-REQUEST ::= 0
 /** Handshake message type `client_hello`. */
 HS-CLIENT-HELLO ::= 1
 /** Handshake message type `server_hello` (also used by `HelloRetryRequest`). */
@@ -52,10 +54,16 @@ HS-NEW-SESSION-TICKET ::= 4
 HS-ENCRYPTED-EXTENSIONS ::= 8
 /** Handshake message type `certificate`. */
 HS-CERTIFICATE ::= 11
+/** Handshake message type `server_key_exchange` (TLS 1.2 only). */
+HS-SERVER-KEY-EXCHANGE ::= 12
 /** Handshake message type `certificate_request`. */
 HS-CERTIFICATE-REQUEST ::= 13
+/** Handshake message type `server_hello_done` (TLS 1.2 only). */
+HS-SERVER-HELLO-DONE ::= 14
 /** Handshake message type `certificate_verify`. */
 HS-CERTIFICATE-VERIFY ::= 15
+/** Handshake message type `client_key_exchange` (TLS 1.2 only). */
+HS-CLIENT-KEY-EXCHANGE ::= 16
 /** Handshake message type `finished`. */
 HS-FINISHED ::= 20
 /** Handshake message type `key_update`. */
@@ -129,10 +137,14 @@ EXT-SERVER-NAME ::= 0x0000
 EXT-MAX-FRAGMENT-LENGTH ::= 0x0001
 /** Extension `supported_groups`. */
 EXT-SUPPORTED-GROUPS ::= 0x000a
+/** Extension `ec_point_formats` (RFC 8422, TLS 1.2 only). */
+EXT-EC-POINT-FORMATS ::= 0x000b
 /** Extension `signature_algorithms`. */
 EXT-SIGNATURE-ALGORITHMS ::= 0x000d
 /** Extension `application_layer_protocol_negotiation` (RFC 7301). */
 EXT-ALPN ::= 0x0010
+/** Extension `extended_master_secret` (RFC 7627, TLS 1.2 only). */
+EXT-EXTENDED-MASTER-SECRET ::= 0x0017
 /** Extension `record_size_limit` (RFC 8449). */
 EXT-RECORD-SIZE-LIMIT ::= 0x001c
 /** Extension `pre_shared_key`. */
@@ -147,6 +159,8 @@ EXT-PSK-KEY-EXCHANGE-MODES ::= 0x002d
 EXT-SIGNATURE-ALGORITHMS-CERT ::= 0x0032
 /** Extension `key_share`. */
 EXT-KEY-SHARE ::= 0x0033
+/** Extension `renegotiation_info` (RFC 5746, TLS 1.2 only). */
+EXT-RENEGOTIATION-INFO ::= 0xff01
 
 // ---------------------------------------------------------------------------
 // Hard bounds on untrusted input.
@@ -177,6 +191,8 @@ MAX-ENCRYPTED-EXTENSIONS-SIZE ::= 4096
 MAX-CERTIFICATE-REQUEST-SIZE ::= 4096
 /** Maximum accepted `CertificateVerify` size. */
 MAX-CERTIFICATE-VERIFY-SIZE ::= 2048
+/** Maximum accepted TLS 1.2 `ServerKeyExchange` size. */
+MAX-SERVER-KEY-EXCHANGE-SIZE ::= 2048
 /** Maximum X.509 certificates allowed in a peer `Certificate` chain. */
 MAX-CERT-CHAIN-LENGTH ::= 8
 

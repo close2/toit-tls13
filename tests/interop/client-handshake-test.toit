@@ -310,31 +310,36 @@ test-openssl-server-variants tmp/string network/net.Client -> none:
     key-path := files[2] as string
     anchors := TrustAnchor.list-from-pem ca-pem
 
-    probe-sock := network.tcp-listen 0
-    port := probe-sock.local-address.port
-    probe-sock.close
-
+    // Let s_server pick a free port: probing for one first races with other
+    // sockets in the ephemeral port range ("Address already in use").
     proc := pipe.fork "openssl" [
       "openssl", "s_server",
-      "-accept", "127.0.0.1:$port",
+      "-accept", "127.0.0.1:0",
       "-cert", cert-path,
       "-key", key-path,
       "-tls1_3",
       "-www",
     ] --create-stdin=true --create-stdout=true --create-stderr=true
 
+    // `s_server` prints "ACCEPT 127.0.0.1:<port>" once it is ready for connections.
+    ready := monitor.Latch
     task::
-      while proc.stdout.in.read: null
+      output := ""
+      while chunk := proc.stdout.in.read:
+        if not ready.has-value:
+          output += chunk.to-string-non-throwing
+          start := output.index-of "ACCEPT 127.0.0.1:"
+          end := start < 0 ? -1 : output.index-of "\n" start
+          if end > 0: ready.set (int.parse output[start + 17..end].trim)
+      if not ready.has-value: ready.set null
+    errors := ""
     task::
-      while proc.stderr.in.read: null
+      while chunk := proc.stderr.in.read: errors += chunk.to-string-non-throwing
 
     try:
-      raw/any := null
-      20.repeat:
-        if not raw:
-          err := catch: raw = network.tcp-connect "127.0.0.1" port
-          if err: sleep --ms=50
-      expect-not-null raw
+      port := with-timeout --ms=10_000: ready.get
+      if not port: throw "s_server did not start: $errors"
+      raw := network.tcp-connect "127.0.0.1" port
 
       // Test 1: Full handshake with CA TrustAnchor.
       issued/ClientSessionTicket? := null

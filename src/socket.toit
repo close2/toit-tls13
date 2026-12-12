@@ -14,6 +14,7 @@ import .constants
 import .handshake-codec
 import .key-schedule
 import .record
+import .tls12-client show Tls12CipherSuite
 
 /**
 Completed handshake state handed off to $Socket.
@@ -31,9 +32,12 @@ class HandshakeSession:
   is-client/bool
   resumption-master-secret/ByteArray?
   new-session-ticket-handler/Lambda?
+  /** The negotiated TLS 1.2 suite, or `null` for TLS 1.3 sessions. */
+  tls12-suite/Tls12CipherSuite?
 
   constructor
       --.suite
+      --.tls12-suite=null
       --.record-reader
       --.record-writer
       --.key-schedule
@@ -87,6 +91,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   is-client_/bool := false
   resumption-master-secret_/ByteArray? := null
   new-session-ticket-handler_/Lambda? := null
+  tls12-suite_/Tls12CipherSuite? := null
 
   alpn-protocol_/string? := null
   server-name_/string? := null
@@ -125,9 +130,26 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       --config/ClientConfig=ClientConfig:
     return open-client-socket raw-socket --server-name=server-name --config=config
 
-  /** Negotiated cipher suite, or `null` before handshake completion. */
+  /**
+  Negotiated cipher suite, or `null` before handshake completion.
+
+  For TLS 1.2 connections this is the TLS 1.3 suite with the same AEAD and
+    hash. Use $tls12-cipher-suite for the negotiated TLS 1.2 suite.
+  */
   cipher-suite -> CipherSuite?:
     return suite_
+
+  /** The negotiated TLS 1.2 cipher suite, or `null` for TLS 1.3 connections. */
+  tls12-cipher-suite -> Tls12CipherSuite?:
+    return tls12-suite_
+
+  /**
+  The negotiated protocol version ($TLS-VERSION-13 or $TLS-VERSION-12), or
+    `null` before handshake completion.
+  */
+  protocol-version -> int?:
+    if not suite_: return null
+    return tls12-suite_ ? TLS-VERSION-12 : TLS-VERSION-13
 
   /** Negotiated ALPN protocol, or `null` if none was negotiated. */
   alpn-protocol -> string?:
@@ -202,6 +224,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       is-client_ = session.is-client
       resumption-master-secret_ = session.resumption-master-secret
       new-session-ticket-handler_ = session.new-session-ticket-handler
+      tls12-suite_ = session.tls12-suite
       handshake-completed_ = true
       return true
     return false
@@ -257,6 +280,10 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
         : data
     handshake-frag-buffer_ = null
 
+    if tls12-suite_:
+      handle-tls12-post-handshake-bytes_ combined
+      return
+
     cursor := 0
     while cursor < combined.size:
       avail := combined.size - cursor
@@ -298,6 +325,24 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
         continue
 
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected post-handshake message $msg-type")
+
+  /**
+  Handles TLS 1.2 handshake messages after the handshake.
+
+  The only legal one for a client is `HelloRequest`, which we ignore since we
+    don't renegotiate (RFC 5246 Section 7.4.1.1).
+  */
+  handle-tls12-post-handshake-bytes_ data/ByteArray -> none:
+    cursor := 0
+    while cursor < data.size:
+      if data[cursor] != HS-HELLO-REQUEST or not is-client_:
+        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected post-handshake message $data[cursor]")
+      if data.size - cursor < 4:
+        handshake-frag-buffer_ = data[cursor..].copy
+        return
+      if (io.BIG-ENDIAN.uint24 data (cursor + 1)) != 0:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid HelloRequest length")
+      cursor += 4
 
   handle-key-update_ req/int -> none:
     if req != 0 and req != 1:
