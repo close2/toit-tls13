@@ -178,6 +178,7 @@ class HandshakeReader extends io.Reader:
   pending-hash_/Deque := Deque
   pending-pos_/int := 0
   hashed-total_/int := 0
+  defer-sync_/bool := false
 
   constructor .chunk-supplier_ --transcript-sink/Lambda?=null:
     transcript-sink_ = transcript-sink
@@ -190,6 +191,34 @@ class HandshakeReader extends io.Reader:
   */
   set-transcript-sink sink/Lambda? -> none:
     transcript-sink_ = sink
+
+  /**
+  Calls $block without feeding bytes to the transcript sink, even when more
+    data is pulled from the record stream.
+
+  Afterwards the caller decides with $sync-transcript or
+    $discard-unsynced-transcript what happens to the bytes consumed so far.
+  */
+  defer-transcript [block] -> any:
+    defer-sync_ = true
+    try:
+      return block.call
+    finally:
+      defer-sync_ = false
+
+  /**
+  Consumes all bytes read so far without feeding them to the transcript sink.
+
+  Used for messages that are not part of the transcript, like a TLS 1.2
+    `HelloRequest` (RFC 5246 Section 7.4.1.1).
+  */
+  discard-unsynced-transcript -> none:
+    sink := transcript-sink_
+    transcript-sink_ = null
+    try:
+      sync-transcript
+    finally:
+      transcript-sink_ = sink
 
   /** Limits total bytes delivered from the underlying stream to $limit. */
   set-limit limit/int? -> none:
@@ -213,7 +242,7 @@ class HandshakeReader extends io.Reader:
         pending-pos_ = 0
 
   read_ -> ByteArray?:
-    sync-transcript
+    if not defer-sync_: sync-transcript
     if limit_ != null and delivered_ >= limit_:
       return null
     while chunk_ == null or pos_ >= chunk_.size:

@@ -292,6 +292,10 @@ class ClientHandshake_:
 
         record-writer.write-plaintext-handshake ch1.bytes
         record-reader.allow-ccs = true
+        // A TLS 1.2 server may send warning alerts (like unrecognized_name)
+        // before its ServerHello. TLS 1.3 treats all alerts as fatal again
+        // once it is selected (RFC 8446 Section 6.2).
+        record-reader.ignore-warning-alerts = tls12 != null
         sent-ccs := false
 
         sh1-transcript := io.Buffer
@@ -334,6 +338,7 @@ class ClientHandshake_:
               --key-share-group=initial-group
               --key-share=eph
 
+        record-reader.ignore-warning-alerts = false
         if hs-reader1.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing data after ServerHello")
 

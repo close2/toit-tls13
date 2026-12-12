@@ -15,9 +15,7 @@ Supported profile:
   No CBC, no RC4, no NULL ciphers.
 - Extended master secret (RFC 7627) when the server supports it.
 - Secure renegotiation indication (RFC 5746), but renegotiation itself is
-  refused; `HelloRequest` messages after the handshake are ignored. (A
-  `HelloRequest` in the middle of the handshake, which RFC 5246 says to
-  ignore as well, aborts it; servers don't send it there in practice.)
+  refused; `HelloRequest` messages are ignored.
 - Warning alerts are ignored (TLS 1.3 treats them as fatal).
 - No session resumption (neither session IDs nor tickets).
 - No client certificates: a `CertificateRequest` is answered with an empty
@@ -265,6 +263,7 @@ class Tls12ClientHandshake_:
   // The CertificateRequest body is skipped (streamed), not buffered, but its
   // list of acceptable CAs can be long: some servers send hundreds of names.
   static MAX-CERTIFICATE-REQUEST-SIZE_ ::= 1 << 20
+  static MAX-HELLO-REQUESTS_ ::= 16
 
   config_/ClientConfig
   tls12_/Tls12Config
@@ -276,6 +275,7 @@ class Tls12ClientHandshake_:
   record-reader_/RecordReader
   record-writer_/RecordWriter
   transcript_/KeySchedule
+  hello-requests_/int := 0
 
   constructor
       --config/ClientConfig
@@ -321,7 +321,7 @@ class Tls12ClientHandshake_:
     hs-reader_.set-transcript-sink (:: | b from to | transcript_.add-transcript b from to)
 
     // Server Certificate.
-    cert-hdr := parse-handshake-header hs-reader_
+    cert-hdr := read-header_ hs-reader_
         --expected-type=HS-CERTIFICATE
         --max-len=config_.max-certificate-chain-size
     certs-der := parse-certificate-body_ cert-hdr.end-offset
@@ -334,7 +334,7 @@ class Tls12ClientHandshake_:
         --verify-hostname=config_.verify-hostname
 
     // ServerKeyExchange.
-    ske-hdr := parse-handshake-header hs-reader_
+    ske-hdr := read-header_ hs-reader_
         --expected-type=HS-SERVER-KEY-EXCHANGE
         --max-len=MAX-SERVER-KEY-EXCHANGE-SIZE
     ske := hs-reader_.read-bytes ske-hdr.body-len
@@ -360,21 +360,20 @@ class Tls12ClientHandshake_:
     verify-signature_ scheme signed ske[params-end + 4..] leaf-spki
 
     // Optional CertificateRequest, then ServerHelloDone.
-    next := parse-handshake-header hs-reader_ --max-len=MAX-CERTIFICATE-REQUEST-SIZE_
+    next := read-header_ hs-reader_ --max-len=MAX-CERTIFICATE-REQUEST-SIZE_
     certificate-requested := false
     if next.msg-type == HS-CERTIFICATE-REQUEST:
       // We don't have a client certificate; the body doesn't matter.
       hs-reader_.skip next.body-len
       hs-reader_.sync-transcript
       certificate-requested = true
-      next = parse-handshake-header hs-reader_ --max-len=0
+      next = read-header_ hs-reader_ --max-len=0
     if next.msg-type != HS-SERVER-HELLO-DONE:
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected ServerHelloDone, got $next.msg-type")
     if next.body-len != 0:
       throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Non-empty ServerHelloDone")
     hs-reader_.sync-transcript
-    if hs-reader_.has-buffered-chunk or record-reader_.has-buffered-plaintext-handshake:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing data after ServerHelloDone")
+    skip-trailing-hello-requests_ hs-reader_ --record-reader=record-reader_
 
     eph/EcKeyPair := key-share
     own-eph/EcKeyPair? := null
@@ -432,12 +431,11 @@ class Tls12ClientHandshake_:
       record-reader_.set-tls12-read-keys server-keys --explicit-nonce-size=suite_.explicit-nonce-size
 
       fin-reader := HandshakeReader:: read-encrypted-handshake-chunk_
-      fin-hdr := parse-handshake-header fin-reader --expected-type=HS-FINISHED --max-len=VERIFY-DATA-SIZE_
+      fin-hdr := read-header_ fin-reader --expected-type=HS-FINISHED --max-len=VERIFY-DATA-SIZE_
       if fin-hdr.body-len != VERIFY-DATA-SIZE_:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid server Finished length")
       server-verify := fin-reader.read-bytes VERIFY-DATA-SIZE_
-      if fin-reader.has-buffered-chunk:
-        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes after server Finished")
+      skip-trailing-hello-requests_ fin-reader
       if not constant-time-equals server-verify expected-server-verify:
         throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "Server Finished verify_data mismatch")
       transcript_.drop-transcript
@@ -459,6 +457,45 @@ class Tls12ClientHandshake_:
         --server-name=(server-name_.is-empty ? null : server-name_)
         --session-resumed=false
         --is-client=true
+
+  /**
+  Reads the next handshake header from $reader, skipping `HelloRequest`
+    messages, which the client must ignore while negotiating and which are not
+    part of the transcript (RFC 5246 Section 7.4.1.1).
+  */
+  read-header_ reader/HandshakeReader --expected-type/int?=null --max-len/int -> HandshakeHeader:
+    while true:
+      // Hash everything before the header, so that only a HelloRequest's
+      // own bytes can be discarded below. The header may span records.
+      reader.sync-transcript
+      hdr := reader.defer-transcript: parse-handshake-header reader --max-len=max-len
+      if hdr.msg-type == HS-HELLO-REQUEST:
+        skip-hello-request_ reader hdr
+        continue
+      if expected-type != null and hdr.msg-type != expected-type:
+        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected handshake type $expected-type, got $hdr.msg-type")
+      return hdr
+
+  skip-hello-request_ reader/HandshakeReader hdr/HandshakeHeader -> none:
+    if hdr.body-len != 0:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid HelloRequest length")
+    reader.discard-unsynced-transcript
+    hello-requests_++
+    if hello-requests_ > MAX-HELLO-REQUESTS_:
+      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Too many HelloRequest messages")
+
+  /**
+  Skips `HelloRequest` messages that follow the last message of a server flight
+    in the same record. Anything else there is an error.
+  */
+  skip-trailing-hello-requests_ reader/HandshakeReader --record-reader/RecordReader?=null -> none:
+    while reader.has-buffered-chunk or (record-reader and record-reader.has-buffered-plaintext-handshake):
+      reader.sync-transcript
+      // The body isn't read, so any declared size is fine here.
+      hdr := reader.defer-transcript: parse-handshake-header reader --max-len=0xff_ffff
+      if hdr.msg-type != HS-HELLO-REQUEST:
+        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected handshake message $hdr.msg-type after server flight")
+      skip-hello-request_ reader hdr
 
   apply-record-limits_ -> none:
     sh := server-hello_
