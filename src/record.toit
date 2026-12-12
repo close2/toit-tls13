@@ -10,7 +10,7 @@ import .cipher-suite
 import .constants
 import .key-schedule
 
-/** Chunk size per `Aead_.add` call to keep transient heap small. */
+/** Chunk size per `Aead_.add` call when encrypting, to keep transient heap small. */
 AEAD-CHUNK-SIZE_ ::= 512
 /** Maximum dummy ChangeCipherSpec records permitted during a handshake. */
 MAX-CCS-RECORDS_ ::= 2
@@ -632,13 +632,15 @@ class RecordReader:
         decryptor.start --authenticated-data=header
         remaining := ciphertext-len
         while remaining > 0:
-          encrypted := reader_.read --max-size=(min remaining AEAD-CHUNK-SIZE_)
+          encrypted := reader_.read --max-size=remaining
           if not encrypted:
             throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Unexpected EOF inside encrypted record")
           remaining -= encrypted.size
-          // Copy slice before passing to Aead_.add so internal buffer reuse
-          // never mutates io.Reader's buffered ByteArray.
-          plain := decryptor.add encrypted.copy
+          // The reader has handed over these bytes, so the decryptor may
+          // reuse them: it writes the plaintext of the next chunk into them
+          // (only within the slice, if the next chunk fits). This saves a
+          // copy of every received byte.
+          plain := decryptor.add encrypted
           if plain.size > 0: slices.add plain
         if not reader_.try-ensure-buffered suite_.tag-size:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated AEAD tag")
@@ -735,11 +737,12 @@ class RecordReader:
         decryptor.start --authenticated-data=(tls12-additional-data seq record-type plaintext-len)
         remaining := plaintext-len
         while remaining > 0:
-          encrypted := reader_.read --max-size=(min remaining AEAD-CHUNK-SIZE_)
+          encrypted := reader_.read --max-size=remaining
           if not encrypted:
             throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Unexpected EOF inside encrypted record")
           remaining -= encrypted.size
-          plain := decryptor.add encrypted.copy
+          // See $read-encrypted: the decryptor may reuse the bytes.
+          plain := decryptor.add encrypted
           if plain.size > 0: slices.add plain
         if not reader_.try-ensure-buffered tag-size:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated AEAD tag")
