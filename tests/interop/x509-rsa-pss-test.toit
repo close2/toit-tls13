@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import crypto.ec show EcKey
+import crypto.rsa show RsaKey
 import crypto.sha show Sha256
 import expect show *
 import host.directory
@@ -21,17 +22,60 @@ import tls13 show
     parse-pem-certificates
     verify-certificate-chain
     verify-rsa-pss
+import tls13.rsa-pss show sign-rsa-pss
 
 main:
   tmp := directory.mkdtemp "/tmp/tls13-x509-test-"
   try:
     expect WEB-PKI-TRUST-ANCHORS.size >= 25
     test-rsa-pss tmp
+    test-rsa-pss-sign tmp
     test-x509-chains tmp
     test-security-regressions tmp
     print "x509-rsa-pss-test: ALL PASSED"
   finally:
     catch: directory.rmdir tmp --recursive
+
+test-rsa-pss-sign tmp/string -> none:
+  msg := ByteArray 77: (it * 13 + 5) & 0xff
+  msg-path := "$tmp/sign-msg.bin"
+  sig-path := "$tmp/sign-sig.bin"
+  file.write-contents msg --path=msg-path
+  ["2048", "3072", "4096"].do: | bits/string |
+    p1 := "$tmp/sign-$(bits)-p1.pem"
+    p8 := "$tmp/sign-$(bits)-p8.pem"
+    pub-pem := "$tmp/sign-$(bits)-pub.pem"
+    pub-der := "$tmp/sign-$(bits)-pub.der"
+    pipe.backticks ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:$bits", "-out", p8]
+    pipe.backticks ["openssl", "rsa", "-in", p8, "-traditional", "-out", p1]
+    pipe.backticks ["openssl", "pkey", "-in", p8, "-pubout", "-out", pub-pem]
+    pipe.backticks ["openssl", "pkey", "-in", p8, "-pubout", "-outform", "DER", "-out", pub-der]
+    spki-der := file.read-contents pub-der
+    [p1, p8].do: | key-path/string |
+      key := RsaKey.parse-private (file.read-contents key-path)
+      [["sha256", 256], ["sha384", 384], ["sha512", 512]].do: | spec/List |
+        alg := spec[0] as string
+        hash-bits := spec[1] as int
+        sig := sign-rsa-pss key.der msg --hash-bits=hash-bits
+        expect-equals ((int.parse bits) / 8) sig.size
+        expect (verify-rsa-pss spki-der msg sig --hash-bits=hash-bits)
+        // Salted: two signatures of the same message differ.
+        expect-not-equals sig (sign-rsa-pss key.der msg --hash-bits=hash-bits)
+        file.write-contents sig --path=sig-path
+        out := pipe.backticks [
+          "openssl", "pkeyutl", "-verify", "-in", msg-path, "-sigfile", sig-path,
+          "-pubin", "-inkey", pub-pem, "-rawin", "-digest", alg,
+          "-pkeyopt", "rsa_padding_mode:pss",
+          "-pkeyopt", "rsa_pss_saltlen:digest",
+        ]
+        expect (out.contains "Signature Verified Successfully")
+
+  // Malformed keys are rejected.
+  expect-throw-prefix_ "INVALID_RSA_PRIVATE_KEY": sign-rsa-pss #[0x30, 0x00] msg --hash-bits=256
+
+expect-throw-prefix_ prefix/string [block] -> none:
+  e := catch block
+  expect (e is string and (e as string).starts-with prefix)
 
 test-rsa-pss tmp/string -> none:
   ["2048", "4096"].do: | bits/string |

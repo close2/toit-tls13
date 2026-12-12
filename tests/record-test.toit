@@ -261,8 +261,62 @@ test-h3-h5-alert-ccs-eof-and-truncation:
   e6 := catch: r6.read-encrypted
   expect-equals io.Reader.UNEXPECTED-END-OF-READER e6
 
+/**
+Decrypts records that arrive in irregular pieces, some of which span record
+  boundaries, and checks that plaintext slices handed out earlier stay intact.
+
+The reader decrypts into the buffers of ciphertext it has already consumed,
+  so this catches any aliasing between those buffers and later reads.
+*/
+test-irregular-reads-keep-slices-intact:
+  [false, true].do: | tls12 |
+    suite := tls12 ? TLS-AES-128-GCM-SHA256 : TLS-CHACHA20-POLY1305-SHA256
+    sink := PipeReader_
+    writer := RecordWriter (PipeWriter_ sink) suite --max-plaintext-size=2048
+    keys := make-key-pair suite 0x20
+    if tls12:
+      writer.set-tls12-write-keys keys --explicit-nonce-size=8
+    else:
+      writer.set-write-keys keys
+    payload := ByteArray 20_000: (it * 17 + 3) & 0xff
+    writer.write-encrypted payload --content-type=RECORD-TYPE-APPLICATION-DATA
+    writer.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+    sink.close-write
+    wire := io.Buffer
+    while chunk := sink.read: wire.write chunk
+    ciphertext := wire.bytes
+
+    // Deliver the ciphertext in pieces of irregular sizes, growing and shrinking.
+    pieces := []
+    pos := 0
+    i := 0
+    while pos < ciphertext.size:
+      size := min (ciphertext.size - pos) [1, 3000, 17, 900, 2100, 5, 1400, 1401, 64, 4096][i++ % 10]
+      // Fresh arrays, like a socket returns them.
+      pieces.add ciphertext[pos..pos + size].copy
+      pos += size
+    pipe := PipeReader_
+    pieces.do: pipe.push it
+    pipe.close-write
+
+    reader := RecordReader pipe suite
+    read-keys := make-key-pair suite 0x20
+    if tls12:
+      reader.set-tls12-read-keys read-keys --explicit-nonce-size=8
+    else:
+      reader.set-read-keys read-keys
+    slices := []
+    while rec := reader.read-encrypted:
+      while slice := rec.next-slice: slices.add slice
+    // Only check the slices once everything has been read.
+    received := io.Buffer
+    slices.do: received.write it
+    expect-equals payload received.bytes
+    expect reader.is-peer-closed
+
 main:
   test-fragmented-reads-and-multi-record-writes
+  test-irregular-reads-keep-slices-intact
   test-padding-ccs-and-empty-records
   test-bad-tag-and-early-record-size-limit
   test-h3-h5-alert-ccs-eof-and-truncation

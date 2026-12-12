@@ -31,6 +31,8 @@ import .cipher-suite show
     TLS-AES-128-GCM-SHA256
     TLS-AES-256-GCM-SHA384
     TLS-CHACHA20-POLY1305-SHA256
+import .client-certificate show
+    ClientCertificate
 import .client show
     ClientConfig
     ClientSessionTicket

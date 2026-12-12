@@ -9,6 +9,7 @@ import net.tcp
 
 import .alert
 import .cipher-suite
+import .client-certificate show ClientCertificate
 import .constant-time show constant-time-equals
 import .constants
 import .handshake-codec
@@ -148,6 +149,11 @@ class ClientConfig:
     downgraded (RFC 8446 Section 4.1.3).
   */
   tls12/Tls12Config?
+  /**
+  Certificate and key to authenticate the client with if the server asks for
+    one (mutual TLS), or `null` to send no certificate.
+  */
+  client-certificate/ClientCertificate?
 
   constructor
       --.cipher-suites=DEFAULT-CLIENT-CIPHER-SUITES
@@ -167,7 +173,8 @@ class ClientConfig:
       --.require-close-notify=false
       --.offer-max-fragment-length=true
       --tls12/bool=true
-      --tls12-config/Tls12Config?=null:
+      --tls12-config/Tls12Config?=null
+      --.client-certificate=null:
     if cipher-suites.is-empty:
       throw "INVALID_ARGUMENT: cipher-suites must not be empty"
     cipher-suites.do:
@@ -479,7 +486,7 @@ class ClientHandshake_:
           record-writer.apply-peer-record-size-limit (mfl-bytes + 1)
           record-reader.set-local-max-fragment-length mfl-bytes
 
-        cert-request-ctx/ByteArray? := null
+        cert-request/ParsedCertificateRequest? := null
         pre-finished-hash/ByteArray? := null
 
         if using-psk:
@@ -489,7 +496,7 @@ class ClientHandshake_:
           next-type := next-hdr.msg-type
           next-end := next-hdr.end-offset
           if next-type == HS-CERTIFICATE-REQUEST:
-            cert-request-ctx = parse-certificate-request-body hs-enc-reader next-end
+            cert-request = parse-certificate-request-body hs-enc-reader next-end
             cert-hdr := parse-handshake-header hs-enc-reader
                 --expected-type=HS-CERTIFICATE
                 --max-len=config.max-certificate-chain-size
@@ -542,10 +549,8 @@ class ClientHandshake_:
         if not sent-ccs:
           record-writer.write-change-cipher-spec
 
-        if cert-request-ctx != null:
-          empty-cert := build-empty-client-certificate cert-request-ctx
-          key-schedule.add-transcript empty-cert
-          record-writer.write-handshake-flight empty-cert
+        if cert-request != null:
+          send-client-certificate_ config.client-certificate cert-request key-schedule record-writer
 
         client-fin-data := key-schedule.compute-finished-verify-data
             --base-key=hs-secrets.client-traffic-secret
@@ -614,6 +619,32 @@ class ClientHandshake_:
           write-alert-best-effort record-writer ALERT-LEVEL-FATAL ALERT-HANDSHAKE-FAILURE
         record-writer.close
         record-reader.close
+
+  /**
+  Sends the client's `Certificate` and `CertificateVerify` in response to the
+    $request (RFC 8446 Section 4.4.2), or an empty `Certificate` if there is no
+    $certificate or it can't sign with a scheme the server accepts.
+  */
+  static send-client-certificate_
+      certificate/ClientCertificate?
+      request/ParsedCertificateRequest
+      key-schedule/KeySchedule
+      record-writer/RecordWriter -> none:
+    scheme := certificate ? (certificate.select-tls13-scheme request.signature-algorithms) : null
+    if not scheme:
+      empty-cert := build-empty-client-certificate request.context
+      key-schedule.add-transcript empty-cert
+      record-writer.write-handshake-flight empty-cert
+      return
+    write-certificate-message
+        --certificates=certificate.certificates
+        --key-schedule=key-schedule
+        --record-writer=record-writer
+        --context=request.context
+    signature := certificate.sign-tls13 scheme key-schedule.transcript-hash
+    cv := build-certificate-verify --signature-scheme=scheme --signature=signature
+    key-schedule.add-transcript cv
+    record-writer.write-handshake-flight cv
 
   static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
     rec := record-reader.read-encrypted
