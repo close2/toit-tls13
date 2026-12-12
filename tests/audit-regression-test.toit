@@ -773,7 +773,9 @@ test-t9-tickets-and-config-validation -> none:
       cr-ok
   )
   cr-ok-hdr := parse-handshake-header cr-ok-reader --expected-type=HS-CERTIFICATE-REQUEST
-  expect-equals #[0xaa, 0xbb] (parse-certificate-request-body cr-ok-reader cr-ok-hdr.end-offset)
+  cr-parsed := parse-certificate-request-body cr-ok-reader cr-ok-hdr.end-offset
+  expect-equals #[0xaa, 0xbb] cr-parsed.context
+  expect-equals [SIGNATURE-ECDSA-SECP256R1-SHA256] cr-parsed.signature-algorithms
 
   // 3) spki-pins validation (non-32-byte or non-ByteArray throws INVALID_ARGUMENT).
   expect-throws-prefix "INVALID_ARGUMENT":

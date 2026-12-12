@@ -20,12 +20,13 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
   - **SPKI pinning semantics:** Passing `--spki-pins` *without* `--trust-roots` defaults `trust-roots` to `[]` (**pins-only** mode): the leaf or a validly signed CA certificate in the chain must match a pin, and no Web PKI anchor is required. Pass `--trust-roots=tls13.WEB-PKI-TRUST-ANCHORS` (or custom anchors) together with `--spki-pins` to require both an anchored chain and a pin match.
   - Signatures: ECDSA `P-256`/`P-384`/`P-521`, RSA PKCS#1 v1.5 (CA chains via `crypto.rsa`), and RSA-PSS (`0x0804`/`0x0805`/`0x0806`) accelerated via the Toit SDK `bignum.mod-exp` (mbedTLS MPI) primitive (public exponent bounded to `<= 2^17 + 1`).
   - Stateless `ClientSessionTicket` resumption (`psk_dhe_ke`).
+  - Client certificates (mutual TLS) with `ClientConfig --client-certificate`: ECDSA `P-256`/`P-384`/`P-521` and RSA 2048 to 4096 bits, in TLS 1.3 and TLS 1.2. RSA keys sign with RSA-PSS in TLS 1.3, and with PKCS#1 v1.5 or RSA-PSS (whichever the server accepts) in TLS 1.2. RSA-PSS signing runs in Toit on the SDK's `bignum` primitive, with base and exponent blinding and a check of every signature, like mbedTLS. If the server accepts none of the key's signature schemes, the client sends no certificate.
 - **TLS 1.2 client fallback (`Tls12Config`, enabled by default):** Clients offer TLS 1.3 and TLS 1.2 in the same `ClientHello`, so servers that only speak TLS 1.2 (many MQTT brokers, older HTTPS servers) work too. TLS 1.3 is always preferred, and the RFC 8446 downgrade sentinel is checked, so a TLS 1.3 server can't be downgraded.
   - Key exchange: ECDHE (`secp256r1`, `secp384r1`, `secp521r1`) with ECDSA or RSA certificates. No static RSA key exchange, no finite-field DHE.
   - Cipher suites: `TLS_ECDHE_{ECDSA,RSA}_WITH_AES_128_GCM_SHA256`, `..._AES_256_GCM_SHA384`, and `..._CHACHA20_POLY1305_SHA256`. No CBC, RC4, or NULL ciphers.
   - `ServerKeyExchange` signatures: ECDSA, RSA-PSS, and RSA PKCS#1 v1.5 (SHA-256/384/512).
   - Extended master secret (RFC 7627) when the server supports it (`--require-extended-master-secret` to insist), secure renegotiation indication (RFC 5746); renegotiation itself is refused and `HelloRequest` is ignored.
-  - Same certificate validation, `record_size_limit`/`max_fragment_length`, and ALPN as TLS 1.3. No session resumption, no client certificates (a `CertificateRequest` is answered with an empty `Certificate`).
+  - Same certificate validation, `record_size_limit`/`max_fragment_length`, and ALPN as TLS 1.3. Client certificates as in TLS 1.3; the signature must use the hash of the cipher suite (SHA-256, or SHA-384 for the AES-256 suites). No session resumption.
   - `Socket.protocol-version` and `Socket.tls12-cipher-suite` report what was negotiated.
   - `ClientConfig --no-tls12` restricts a client to TLS 1.3 and lets the compiler drop the TLS 1.2 code (about 12.7 KB of a 32-bit image).
 - **Stateless server session resumption:** AES-256-GCM `NewSessionTicket` (`psk_dhe_ke`) bound to SNI and ALPN with zero per-session server RAM.
@@ -53,6 +54,14 @@ main:
   socket := tls13.Socket.client raw --server-name="broker.hivemq.com"
   socket.handshake
   print socket.protocol-version == tls13.TLS-VERSION-12  // true: this broker only speaks TLS 1.2.
+```
+
+Client with a certificate (mutual TLS):
+
+```toit
+  certificate := tls13.ClientCertificate.from-pem --pem-chain=CERT-PEM --private-key=KEY-PEM
+  config := tls13.ClientConfig --client-certificate=certificate
+  socket := tls13.Socket.client raw --server-name="example.com" --config=config
 ```
 
 Server:

@@ -159,9 +159,9 @@ class Tls12Config:
   Whether to abort the handshake if the server does not support the extended
     master secret (RFC 7627).
 
-  This client never resumes sessions, renegotiates, or authenticates with a
-    certificate, so the attacks that the extended master secret prevents do not
-    apply. Some older servers do not support it.
+  This client never resumes sessions or renegotiates, so the attacks that the
+    extended master secret prevents do not apply, even when it authenticates
+    with a client certificate. Some older servers do not support it.
   */
   require-extended-master-secret/bool
 
@@ -264,6 +264,9 @@ class Tls12ClientHandshake_:
   // list of acceptable CAs can be long: some servers send hundreds of names.
   static MAX-CERTIFICATE-REQUEST-SIZE_ ::= 1 << 20
   static MAX-HELLO-REQUESTS_ ::= 16
+  // ClientCertificateType values (RFC 5246 Section 7.4.4, RFC 8422 Section 5.5).
+  static CERTIFICATE-TYPE-RSA-SIGN_ ::= 1
+  static CERTIFICATE-TYPE-ECDSA-SIGN_ ::= 64
 
   config_/ClientConfig
   tls12_/Tls12Config
@@ -362,11 +365,13 @@ class Tls12ClientHandshake_:
     // Optional CertificateRequest, then ServerHelloDone.
     next := read-header_ hs-reader_ --max-len=MAX-CERTIFICATE-REQUEST-SIZE_
     certificate-requested := false
+    client-scheme/int? := null
     if next.msg-type == HS-CERTIFICATE-REQUEST:
-      // We don't have a client certificate; the body doesn't matter.
-      hs-reader_.skip next.body-len
-      hs-reader_.sync-transcript
+      accepted := parse-certificate-request_ next.end-offset
       certificate-requested = true
+      client-certificate := config_.client-certificate
+      if client-certificate:
+        client-scheme = client-certificate.select-tls12-scheme accepted --hash-bits=(aead.hash-size * 8)
       next = read-header_ hs-reader_ --max-len=0
     if next.msg-type != HS-SERVER-HELLO-DONE:
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected ServerHelloDone, got $next.msg-type")
@@ -389,10 +394,12 @@ class Tls12ClientHandshake_:
 
       flight := io.Buffer
       if certificate-requested:
-        // RFC 5246 Section 7.4.6: an empty certificate_list.
-        empty-cert := encode-handshake-message HS-CERTIFICATE #[0, 0, 0]
-        transcript_.add-transcript empty-cert
-        flight.write empty-cert
+        // RFC 5246 Section 7.4.6: without a usable certificate, an empty
+        // certificate_list.
+        certificates := client-scheme ? config_.client-certificate.certificates : []
+        cert-message := encode-certificate-message_ certificates
+        transcript_.add-transcript cert-message
+        flight.write cert-message
       client-point := encode-ecdh-key-share group eph
       cke-body := ByteArray (1 + client-point.size)
       cke-body[0] = client-point.size
@@ -406,6 +413,18 @@ class Tls12ClientHandshake_:
         master = tls12-prf aead pre-master "extended master secret" transcript_.transcript-hash MASTER-SECRET-SIZE_
       else:
         master = tls12-prf aead pre-master "master secret" (client-random_ + sh.random) MASTER-SECRET-SIZE_
+
+      if client-scheme:
+        // RFC 5246 Section 7.4.8: the signature covers all handshake messages
+        // so far, which is what the running transcript hash contains.
+        signature := config_.client-certificate.sign-tls12 client-scheme transcript_.transcript-hash
+        cv-body := ByteArray 4 + signature.size
+        BIG-ENDIAN.put-uint16 cv-body 0 client-scheme
+        BIG-ENDIAN.put-uint16 cv-body 2 signature.size
+        cv-body.replace 4 signature
+        cv := encode-handshake-message HS-CERTIFICATE-VERIFY cv-body
+        transcript_.add-transcript cv
+        flight.write cv
 
       key-size := aead.key-size
       iv-size := suite_.fixed-iv-size
@@ -508,6 +527,54 @@ class Tls12ClientHandshake_:
       mfl-bytes := max-fragment-length-bytes sh.max-fragment-length
       record-writer_.apply-tls12-plaintext-limit mfl-bytes
       record-reader_.set-local-max-fragment-length mfl-bytes
+
+  /**
+  Parses a TLS 1.2 `CertificateRequest` body (RFC 5246 Section 7.4.4) and
+    returns the signature schemes the server accepts for the certificate types
+    it accepts.
+
+  The list of acceptable CAs is skipped: the client has only one certificate.
+  */
+  parse-certificate-request_ end-offset/int -> List:
+    reader := hs-reader_
+    accepted := []
+    err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
+      if reader.processed + 1 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
+      types-len := reader.read-byte
+      if types-len == 0 or reader.processed + types-len + 2 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest certificate_types")
+      types := reader.read-bytes types-len
+      schemes-len := reader.big-endian.read-uint16
+      if schemes-len < 2 or (schemes-len & 1) != 0 or reader.processed + schemes-len + 2 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest supported_signature_algorithms")
+      rsa-ok := (types.index-of CERTIFICATE-TYPE-RSA-SIGN_) >= 0
+      ecdsa-ok := (types.index-of CERTIFICATE-TYPE-ECDSA-SIGN_) >= 0
+      (schemes-len / 2).repeat:
+        scheme := reader.big-endian.read-uint16
+        is-ecdsa := (scheme & 0xff) == 0x03
+        if (is-ecdsa and ecdsa-ok) or (not is-ecdsa and rsa-ok): accepted.add scheme
+      cas-len := reader.big-endian.read-uint16
+      if reader.processed + cas-len != end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest certificate_authorities")
+      reader.skip cas-len
+    if err:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
+    reader.sync-transcript
+    return accepted
+
+  /** Encodes a TLS 1.2 `Certificate` message (RFC 5246 Section 7.4.2). */
+  static encode-certificate-message_ certificates/List -> ByteArray:
+    list-len := 0
+    certificates.do: list-len += 3 + (it as ByteArray).size
+    body := ByteArray 3 + list-len
+    BIG-ENDIAN.put-uint24 body 0 list-len
+    pos := 3
+    certificates.do: | der/ByteArray |
+      BIG-ENDIAN.put-uint24 body pos der.size
+      body.replace (pos + 3) der
+      pos += 3 + der.size
+    return encode-handshake-message HS-CERTIFICATE body
 
   /** Parses a TLS 1.2 `Certificate` body (RFC 5246 Section 7.4.2). */
   parse-certificate-body_ end-offset/int -> List:

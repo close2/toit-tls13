@@ -9,9 +9,6 @@ Interoperability tests of the TLS 1.2 client fallback against `openssl s_server`
 import expect show *
 import host.directory
 import host.file
-import host.os
-import host.pipe
-import monitor
 import net
 
 import tls13 show
@@ -20,19 +17,15 @@ import tls13 show
     GROUP-SECP256R1
     GROUP-SECP384R1
     GROUP-SECP521R1
-    Socket
     TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256
     TLS-ECDHE-ECDSA-WITH-AES-256-GCM-SHA384
     TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256
     TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256
     TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384
     TLS-ECDHE-RSA-WITH-CHACHA20-POLY1305-SHA256
-    TLS-VERSION-12
-    TLS-VERSION-13
-    Tls12CipherSuite
     Tls12Config
-    TlsAlertException
-    TrustAnchor
+
+import .s-server
 
 main:
   tmp := directory.mkdtemp "/tmp/tls12-client-test-"
@@ -109,113 +102,3 @@ main:
   finally:
     network.close
     catch: directory.rmdir tmp --recursive
-
-class Credentials:
-  cert-path/string
-  key-path/string
-  anchors/List
-
-  constructor .cert-path .key-path .anchors:
-
-generate-ca-signed-cert tmp/string prefix/string alg-args/List -> Credentials:
-  ca-key := "$tmp/$(prefix)-ca.key"
-  ca-cert := "$tmp/$(prefix)-ca.pem"
-  key := "$tmp/$(prefix).key"
-  csr := "$tmp/$(prefix).csr"
-  cert := "$tmp/$(prefix).pem"
-  ext := "$tmp/$(prefix).ext"
-
-  pipe.backticks ["openssl", "ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", ca-key]
-  pipe.backticks [
-    "openssl", "req", "-x509", "-new", "-key", ca-key, "-sha384",
-    "-days", "7", "-subj", "/CN=$prefix Root CA",
-    "-addext", "basicConstraints=critical,CA:TRUE",
-    "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-    "-out", ca-cert,
-  ]
-  pipe.backticks (["openssl", "genpkey"] + alg-args + ["-out", key])
-  pipe.backticks ["openssl", "req", "-new", "-key", key, "-subj", "/CN=localhost", "-out", csr]
-  file.write-contents "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n" --path=ext
-  pipe.backticks [
-    "openssl", "x509", "-req", "-in", csr, "-CA", ca-cert, "-CAkey", ca-key,
-    "-CAcreateserial", "-out", cert, "-days", "5", "-sha384", "-extfile", ext,
-  ]
-  anchors := TrustAnchor.list-from-pem (file.read-contents ca-cert).to-string
-  return Credentials cert key anchors
-
-test-suite network/net.Client creds/Credentials openssl-cipher/string suite/Tls12CipherSuite -> none:
-  test-server network creds ["-cipher", openssl-cipher] --name=suite.name --expected-suite=suite
-
-/**
-Starts `openssl s_server -www` with the $creds and $extra-args, connects, and
-  fetches the status page.
-*/
-test-server network/net.Client creds/Credentials extra-args/List
-    --name/string
-    --config/ClientConfig=(ClientConfig --trust-roots=creds.anchors)
-    --server-name/string="localhost"
-    --tls13/bool=false
-    --openssl-conf/string?=null
-    --expected-suite/Tls12CipherSuite?=null
-    --expect-failure/bool=false
-    --expect-alert/int?=null:
-  // Let s_server pick a free port: probing for one first races with other
-  // sockets in the ephemeral port range.
-  args := [
-    "openssl", "s_server",
-    "-accept", "127.0.0.1:0",
-    "-cert", creds.cert-path,
-    "-key", creds.key-path,
-    tls13 ? "-tls1_3" : "-tls1_2",
-    "-www",
-  ] + extra-args
-  env := openssl-conf ? {"OPENSSL_CONF": openssl-conf} : null
-  proc := pipe.fork "openssl" args
-      --environment=env
-      --create-stdin=true
-      --create-stdout=true
-      --create-stderr=true
-  // `s_server` prints "ACCEPT 127.0.0.1:<port>" once it is ready for connections.
-  ready := monitor.Latch
-  task::
-    output := ""
-    while chunk := proc.stdout.in.read:
-      if not ready.has-value:
-        output += chunk.to-string-non-throwing
-        start := output.index-of "ACCEPT 127.0.0.1:"
-        end := start < 0 ? -1 : output.index-of "\n" start
-        if end > 0: ready.set (int.parse output[start + 17..end].trim)
-    if not ready.has-value: ready.set null
-  errors := ""
-  task::
-    while chunk := proc.stderr.in.read: errors += chunk.to-string-non-throwing
-
-  try:
-    port := with-timeout --ms=10_000: ready.get
-    if not port: throw "$name: s_server did not start: $errors"
-    raw := network.tcp-connect "127.0.0.1" port
-
-    sock := Socket.client raw --server-name=server-name --config=config
-    try:
-      err := catch:
-        sock.handshake
-        sock.out.write "GET / HTTP/1.0\r\n\r\n"
-        reply := sock.in.read-all.to-string-non-throwing
-        expected-version := tls13 ? "TLSv1.3" : "TLSv1.2"
-        if not reply.contains "Protocol  : $expected-version":
-          throw "unexpected reply: $reply[..min 400 reply.size]"
-        expect-equals (tls13 ? TLS-VERSION-13 : TLS-VERSION-12) sock.protocol-version
-        if expected-suite:
-          expect-equals expected-suite.id sock.tls12-cipher-suite.id
-      if expect-alert:
-        expect (err is TlsAlertException)
-        expect-equals expect-alert (err as TlsAlertException).description
-      else if expect-failure:
-        expect-not-null err
-      else if err:
-        throw "$name: $err"
-      print "ok: $name$(err ? " (failed as expected: $err)" : "")"
-    finally:
-      sock.close
-  finally:
-    catch: proc.kill --wait --hard-after-ms=0

@@ -684,17 +684,19 @@ $record-writer's coalesced handshake flight buffer.
 write-certificate-message
     --certificates/List
     --key-schedule/KeySchedule
-    --record-writer/RecordWriter -> none:
+    --record-writer/RecordWriter
+    --context/ByteArray=#[] -> none:
   cert-list-len := 0
   certificates.do: | der |
     cert-list-len += 3 + (der as ByteArray).size + 2
 
-  body-len := 1 + 3 + cert-list-len
-  header := ByteArray 8
+  body-len := 1 + context.size + 3 + cert-list-len
+  header := ByteArray 8 + context.size
   header[0] = HS-CERTIFICATE
   BIG-ENDIAN.put-uint24 header 1 body-len
-  header[4] = 0x00  // certificate_request_context (empty)
-  BIG-ENDIAN.put-uint24 header 5 cert-list-len
+  header[4] = context.size  // certificate_request_context
+  header.replace 5 context
+  BIG-ENDIAN.put-uint24 header (5 + context.size) cert-list-len
   key-schedule.add-transcript header
   record-writer.write-handshake-flight header
 
@@ -1195,14 +1197,24 @@ parse-encrypted-extensions
   reader.sync-transcript
   return out
 
+/** A parsed `CertificateRequest`. */
+class ParsedCertificateRequest:
+  /** The `certificate_request_context` (TLS 1.3), to echo in the `Certificate`. */
+  context/ByteArray
+  /** The signature schemes the server accepts in `CertificateVerify`. */
+  signature-algorithms/List
+
+  constructor .context .signature-algorithms:
+
 /**
-Parses a `CertificateRequest` body after its 4-byte header has already been read,
-  returning the `certificate_request_context` bytes.
+Parses a TLS 1.3 `CertificateRequest` body after its 4-byte header has already
+  been read.
 
 The `signature_algorithms` extension is mandatory (RFC 8446 Section 4.3.2).
 */
-parse-certificate-request-body reader/HandshakeReader end-offset/int -> ByteArray:
+parse-certificate-request-body reader/HandshakeReader end-offset/int -> ParsedCertificateRequest:
   ctx := #[]
+  schemes := []
   err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
     if reader.processed + 1 > end-offset:
       throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
@@ -1230,7 +1242,7 @@ parse-certificate-request-body reader/HandshakeReader end-offset/int -> ByteArra
         list-len := reader.big-endian.read-uint16
         if list-len < 2 or (list-len & 1) != 0 or 2 + list-len != ext-len:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest signature_algorithms list")
-        reader.skip list-len
+        (list-len / 2).repeat: schemes.add reader.big-endian.read-uint16
       else:
         reader.skip ext-len
     if not seen.contains EXT-SIGNATURE-ALGORITHMS:
@@ -1238,7 +1250,7 @@ parse-certificate-request-body reader/HandshakeReader end-offset/int -> ByteArra
   if err:
     throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
   reader.sync-transcript
-  return ctx
+  return ParsedCertificateRequest ctx schemes
 
 /** Parses server `Certificate` message body after its header, returning DER certificate chain. */
 parse-certificate-message-body reader/HandshakeReader end-offset/int -> List:
