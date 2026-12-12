@@ -1,6 +1,7 @@
 # `tls13`
 
-Low-RAM pure-Toit TLS 1.3 (`RFC 8446`) transport library for ESP32 and host targets.
+Low-RAM pure-Toit TLS 1.3 (`RFC 8446`) transport library for ESP32 and host targets,
+with a TLS 1.2 (`RFC 5246`) fallback for clients.
 
 ## Features
 
@@ -19,6 +20,14 @@ Low-RAM pure-Toit TLS 1.3 (`RFC 8446`) transport library for ESP32 and host targ
   - **SPKI pinning semantics:** Passing `--spki-pins` *without* `--trust-roots` defaults `trust-roots` to `[]` (**pins-only** mode): the leaf or a validly signed CA certificate in the chain must match a pin, and no Web PKI anchor is required. Pass `--trust-roots=tls13.WEB-PKI-TRUST-ANCHORS` (or custom anchors) together with `--spki-pins` to require both an anchored chain and a pin match.
   - Signatures: ECDSA `P-256`/`P-384`/`P-521`, RSA PKCS#1 v1.5 (CA chains via `crypto.rsa`), and RSA-PSS (`0x0804`/`0x0805`/`0x0806`) accelerated via the Toit SDK `bignum.mod-exp` (mbedTLS MPI) primitive (public exponent bounded to `<= 2^17 + 1`).
   - Stateless `ClientSessionTicket` resumption (`psk_dhe_ke`).
+- **TLS 1.2 client fallback (`Tls12Config`, enabled by default):** Clients offer TLS 1.3 and TLS 1.2 in the same `ClientHello`, so servers that only speak TLS 1.2 (many MQTT brokers, older HTTPS servers) work too. TLS 1.3 is always preferred, and the RFC 8446 downgrade sentinel is checked, so a TLS 1.3 server can't be downgraded.
+  - Key exchange: ECDHE (`secp256r1`, `secp384r1`, `secp521r1`) with ECDSA or RSA certificates. No static RSA key exchange, no finite-field DHE.
+  - Cipher suites: `TLS_ECDHE_{ECDSA,RSA}_WITH_AES_128_GCM_SHA256`, `..._AES_256_GCM_SHA384`, and `..._CHACHA20_POLY1305_SHA256`. No CBC, RC4, or NULL ciphers.
+  - `ServerKeyExchange` signatures: ECDSA, RSA-PSS, and RSA PKCS#1 v1.5 (SHA-256/384/512).
+  - Extended master secret (RFC 7627) when the server supports it (`--require-extended-master-secret` to insist), secure renegotiation indication (RFC 5746); renegotiation itself is refused and `HelloRequest` is ignored.
+  - Same certificate validation, `record_size_limit`/`max_fragment_length`, and ALPN as TLS 1.3. No session resumption, no client certificates (a `CertificateRequest` is answered with an empty `Certificate`).
+  - `Socket.protocol-version` and `Socket.tls12-cipher-suite` report what was negotiated.
+  - `ClientConfig --no-tls12` restricts a client to TLS 1.3 and lets the compiler drop the TLS 1.2 code (about 12.7 KB of a 32-bit image).
 - **Stateless server session resumption:** AES-256-GCM `NewSessionTicket` (`psk_dhe_ke`) bound to SNI and ALPN with zero per-session server RAM.
 - **Browser & peer compatibility:** Middlebox `ChangeCipherSpec`, streaming skip of `X25519MLKEM768`/GREASE shares, solicited-only `EncryptedExtensions`, `ALPN`, RFC 8449 `record_size_limit`, and RFC 6066 `max_fragment_length` (automatically offered by clients when `record-size-limit` is in `512..4096` and `offer-max-fragment-length = true`, so OpenSSL and other peers that ignore `record_size_limit` still cap inbound record sizes; `record_size_limit` takes precedence if both are echoed).
 - **Non-blocking shutdown & KeyUpdate:** `close`, `out.close`, and fatal alerts bound writes with `ALERT-WRITE-TIMEOUT` (2 s) so a stalled peer cannot hang teardown. Peer `KeyUpdate(update_requested)` replies are deferred until the next outgoing application record instead of blocking the reader task on the write mutex.
@@ -31,6 +40,22 @@ Low-RAM pure-Toit TLS 1.3 (`RFC 8446`) transport library for ESP32 and host targ
 - **Pending server handshakes:** Bounded by `ServerConfig.max-pending-handshakes` (default `4`) and `handshake-timeout` (default `10 s`).
 
 ## Usage
+
+Client (TLS 1.3, falling back to TLS 1.2):
+
+```toit
+import net
+import tls13
+
+main:
+  network := net.open
+  raw := network.tcp-connect "broker.hivemq.com" 8883
+  socket := tls13.Socket.client raw --server-name="broker.hivemq.com"
+  socket.handshake
+  print socket.protocol-version == tls13.TLS-VERSION-12  // true: this broker only speaks TLS 1.2.
+```
+
+Server:
 
 ```toit
 import tls13

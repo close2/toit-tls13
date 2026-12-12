@@ -392,6 +392,22 @@ verify-x509-signature child/ParsedX509Certificate issuer-spki-der/ByteArray -> b
     return verify-x509-rsa-pss_ child issuer-spki-der
   return false
 
+/**
+Verifies an ECDSA $signature (DER) over $message with the P-256, P-384, or P-521
+  key in $spki-der, hashing with $hash-id (`EcKey.SHA-256`, ...).
+
+Unlike TLS 1.3 `CertificateVerify`, TLS 1.2 does not bind the hash to the curve.
+*/
+verify-ecdsa-spki-signature spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
+  return verify-ecdsa-spki_ spki-der message signature hash-id
+
+/**
+Verifies an RSASSA-PKCS1-v1_5 $signature over $message with the RSA key in
+  $spki-der, hashing with $hash-id (`RsaKey.SHA-256`, ...).
+*/
+verify-rsa-pkcs1-spki-signature spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
+  return verify-rsa-pkcs1-spki_ spki-der message signature hash-id
+
 verify-ecdsa-spki_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
   ok := false
   catch --unwind=(: is-unrecoverable-error it):
