@@ -15,7 +15,10 @@ Supported profile:
   No CBC, no RC4, no NULL ciphers.
 - Extended master secret (RFC 7627) when the server supports it.
 - Secure renegotiation indication (RFC 5746), but renegotiation itself is
-  refused; `HelloRequest` messages are ignored.
+  refused; `HelloRequest` messages after the handshake are ignored. (A
+  `HelloRequest` in the middle of the handshake, which RFC 5246 says to
+  ignore as well, aborts it; servers don't send it there in practice.)
+- Warning alerts are ignored (TLS 1.3 treats them as fatal).
 - No session resumption (neither session IDs nor tickets).
 - No client certificates: a `CertificateRequest` is answered with an empty
   `Certificate`.
@@ -302,6 +305,9 @@ class Tls12ClientHandshake_:
 
     // Renegotiation is not supported, so in TLS 1.2 every ChangeCipherSpec is real.
     record-reader_.allow-ccs = false
+    // TLS 1.2 peers may send warning alerts and continue (repeated control
+    // records are still bounded by the record reader).
+    record-reader_.ignore-warning-alerts = true
 
     // We never offer a session for resumption: a server that echoes our
     // random session ID claims to resume a session we don't have.

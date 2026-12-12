@@ -72,10 +72,15 @@ class TrafficKeys:
 
   Used by TLS 1.2 record protection, where the sequence number is part of the
     additional data (RFC 5246 Section 6.2.3.3).
+
+  TLS 1.2 has no KeyUpdate, so the TLS 1.3 limit ($AEAD-HARD-SEQUENCE-LIMIT)
+    doesn't apply: it would end long-lived connections (for example MQTT
+    subscriptions) after a few days. The sequence number must not wrap
+    (RFC 5246 Section 6.1).
   */
   next-sequence -> int:
-    if seq_ >= AEAD-HARD-SEQUENCE-LIMIT:
-      throw (TlsAlertException.fatal ALERT-INTERNAL-ERROR "AEAD record limit exceeded")
+    if seq_ == int.MAX:
+      throw (TlsAlertException.fatal ALERT-INTERNAL-ERROR "Record sequence number exhausted")
     return seq_++
 
   /**
@@ -405,6 +410,14 @@ class RecordReader:
   require-close-notify/bool := true
   local-record-size-limit_/int? := null
   local-max-fragment-length_/int? := null
+  /**
+  Whether warning alerts (other than `close_notify`) are ignored.
+
+  TLS 1.2 peers may send warnings (for example `unrecognized_name`) and
+    continue. In TLS 1.3 all alerts except `close_notify` and `user_canceled`
+    are fatal (RFC 8446 Section 6.2).
+  */
+  ignore-warning-alerts/bool := false
 
   plaintext-hs-remaining_/int := 0
   peer-closed_/bool := false
@@ -525,7 +538,10 @@ class RecordReader:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Unexpected EOF before ChangeCipherSpec")
       header := reader_.read-bytes RECORD-HEADER-SIZE
       record-type := header[0]
+      version := BIG-ENDIAN.uint16 header 1
       length := BIG-ENDIAN.uint16 header 3
+      if version != LEGACY-VERSION-TLS12:
+        throw (TlsAlertException.fatal ALERT-PROTOCOL-VERSION "Unexpected record version $version")
       if record-type == RECORD-TYPE-ALERT:
         if length != 2 or not reader_.try-ensure-buffered 2:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Malformed alert record")
@@ -770,6 +786,8 @@ class RecordReader:
       peer-closed_ = true
       return true
     if level == ALERT-LEVEL-WARNING and description == ALERT-USER-CANCELED:
+      return false
+    if level == ALERT-LEVEL-WARNING and ignore-warning-alerts:
       return false
     throw (TlsAlertException
         --level=level

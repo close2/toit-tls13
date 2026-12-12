@@ -19,6 +19,8 @@ main:
   test-prf
   test-record-round-trip
   test-record-tampering
+  test-warning-alerts
+  test-no-record-limit
   print "tls12-test: ALL PASSED"
 
 hex str/string -> ByteArray:
@@ -121,3 +123,33 @@ test-record-tampering:
   err := catch: (new-reader suite ccs).read-encrypted
   expect (err is TlsAlertException)
   expect-equals ALERT-UNEXPECTED-MESSAGE (err as TlsAlertException).description
+
+test-warning-alerts:
+  suite := TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256
+  wire := write-records suite: | writer/RecordWriter |
+    writer.write-alert ALERT-LEVEL-WARNING 112  // unrecognized_name.
+    writer.write-encrypted "data".to-byte-array
+  // Ignored in TLS 1.2 mode.
+  reader := new-reader suite wire
+  reader.ignore-warning-alerts = true
+  expect-equals "data" reader.read-encrypted.read-all.to-string
+  // Fatal otherwise (TLS 1.3 semantics).
+  err := catch: (new-reader suite wire).read-encrypted
+  expect (err is TlsAlertException)
+  expect-equals 112 (err as TlsAlertException).description
+
+test-no-record-limit:
+  // TLS 1.2 has no KeyUpdate: the TLS 1.3 per-key record limit must not end
+  // long-lived connections.
+  suite := TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256
+  buffer := io.Buffer
+  writer := RecordWriter buffer suite.aead
+  write-keys := make-keys suite 7
+  write-keys.seq_ = AEAD-HARD-SEQUENCE-LIMIT + 5
+  writer.set-tls12-write-keys write-keys --explicit-nonce-size=suite.explicit-nonce-size
+  writer.write-encrypted "late".to-byte-array
+  reader := RecordReader (io.Reader buffer.bytes) suite.aead --require-close-notify=false
+  read-keys := make-keys suite 7
+  read-keys.seq_ = AEAD-HARD-SEQUENCE-LIMIT + 5
+  reader.set-tls12-read-keys read-keys --explicit-nonce-size=suite.explicit-nonce-size
+  expect-equals "late" reader.read-encrypted.read-all.to-string
