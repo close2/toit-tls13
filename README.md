@@ -35,9 +35,9 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
 
 ## Memory Bounds
 
-- **Outbound records:** One reusable wire buffer per connection sized to `5 + max_plaintext + 1 + 16` bytes (~2.1 KB at the default `2048`-byte limit).
+- **Outbound records:** One reusable wire buffer per connection. It grows with the largest record sent since the handshake, up to `5 + max_plaintext + 1 + 16` bytes (~2.1 KB at the default `2048`-byte limit).
 - **Inbound records:** Bounded to `record-size-limit` (default `2048` bytes) when the peer honours RFC 8449 `record_size_limit` or RFC 6066 `max_fragment_length`. If a peer ignores both extensions, a single inbound TLS 1.3 record can buffer up to the RFC 8446 maximum of `16384` bytes of plaintext (ciphertext up to `16640` bytes) until its AEAD tag is verified.
-- **Certificate chains (client):** The peer's `Certificate` handshake message is buffered up to `ClientConfig.max-certificate-chain-size` (default `16384` bytes) and parsed lazily during chain verification.
+- **Certificate chains (client):** The peer's `Certificate` handshake message is buffered up to `ClientConfig.max-certificate-chain-size` (default `16384` bytes), parsed lazily during chain verification, and released before the server's signature is verified.
 - **Pending server handshakes:** Bounded by `ServerConfig.max-pending-handshakes` (default `4`) and `handshake-timeout` (default `10 s`).
 
 ## Usage

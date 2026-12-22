@@ -18,6 +18,8 @@ MAX-CCS-RECORDS_ ::= 2
 MAX-CONTROL-RECORDS_ ::= 16
 /** Handshake flight coalescing buffer size. */
 HS-CORK-SIZE_ ::= 1024
+/** The wire buffer of a $RecordWriter grows in steps of this size. */
+WIRE-BUF-GRANULARITY_ ::= 256
 /** Padding slack tolerated on top of a negotiated RFC 6066 `max_fragment_length`. */
 MFL-PADDING-SLACK_ ::= 256
 
@@ -42,7 +44,7 @@ class TrafficKeys:
     iv_ = iv
 
   static from-secret suite/CipherSuite traffic-secret/ByteArray -> TrafficKeys:
-    derived := (KeySchedule suite).derive-traffic-keys traffic-secret
+    derived := derive-traffic-keys_ suite traffic-secret
     return TrafficKeys --key=derived.key --iv=derived.iv
 
   key -> ByteArray:
@@ -175,6 +177,7 @@ class RecordWriter:
 
   // Reusable per-connection buffer holding one complete encrypted record
   // (header + ciphertext + tag), so each record is a single `writer_.write`.
+  // Only as big as the biggest record so far: see $ensure-wire-buf_.
   wire-buf_/ByteArray? := null
 
   // TLS 1.2 record protection: `null` for TLS 1.3, otherwise the size of the
@@ -287,6 +290,8 @@ class RecordWriter:
         hs-cork-buf_.fill 0
         hs-cork-buf_ = null
         hs-cork-len_ = 0
+        // Handshake records are bigger than those of many applications.
+        wire-buf_ = null
 
   /**
   Encrypts and writes $data[from..to] as one or more TLSInnerPlaintext records
@@ -307,9 +312,7 @@ class RecordWriter:
       inner-len := r-len + 1
       wire-len := inner-len + suite_.tag-size
       total := RECORD-HEADER-SIZE + wire-len
-      if not wire-buf_ or wire-buf_.size < total:
-        wire-buf_ = ByteArray (RECORD-HEADER-SIZE + max-plaintext-size_ + 1 + suite_.tag-size)
-      wire := wire-buf_
+      wire := ensure-wire-buf_ total --max=(RECORD-HEADER-SIZE + max-plaintext-size_ + 1 + suite_.tag-size)
       wire[0] = RECORD-TYPE-APPLICATION-DATA
       BIG-ENDIAN.put-uint16 wire 1 LEGACY-VERSION-TLS12
       BIG-ENDIAN.put-uint16 wire 3 wire-len
@@ -345,9 +348,7 @@ class RecordWriter:
     List.chunk-up from to max-plaintext-size_: | r-from r-to r-len |
       wire-len := explicit-size + r-len + suite_.tag-size
       total := RECORD-HEADER-SIZE + wire-len
-      if not wire-buf_ or wire-buf_.size < total:
-        wire-buf_ = ByteArray (RECORD-HEADER-SIZE + explicit-size + max-plaintext-size_ + suite_.tag-size)
-      wire := wire-buf_
+      wire := ensure-wire-buf_ total --max=(RECORD-HEADER-SIZE + explicit-size + max-plaintext-size_ + suite_.tag-size)
       wire[0] = content-type
       BIG-ENDIAN.put-uint16 wire 1 LEGACY-VERSION-TLS12
       BIG-ENDIAN.put-uint16 wire 3 wire-len
@@ -378,6 +379,21 @@ class RecordWriter:
         encryptor.close
       writer_.write wire 0 total
     return to - from
+
+  /**
+  Returns a wire buffer of at least $size bytes, where $max is the size of the
+    biggest possible record.
+
+  Many connections only send small messages, so the buffer grows with the
+    records instead of having the maximum size from the start.
+  */
+  ensure-wire-buf_ size/int --max/int -> ByteArray:
+    buffer := wire-buf_
+    if not buffer or buffer.size < size:
+      wire-buf_ = null  // Lets the garbage collector free it for the bigger one.
+      buffer = ByteArray (min max (round-up size WIRE-BUF-GRANULARITY_))
+      wire-buf_ = buffer
+    return buffer
 
   /** Clears retained traffic keys, the wire buffer, and any handshake cork buffer. */
   close -> none:

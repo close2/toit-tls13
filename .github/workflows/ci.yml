@@ -27,6 +27,7 @@ jobs:
           toit tests/tls12-test.toit
           toit tests/tls12-handshake-test.toit
           toit tests/client-certificate-test.toit
+          toit tests/memory-test.toit
           (cd tests/interop && toit x509-rsa-pss-test.toit)
           (cd tests/interop && toit client-handshake-test.toit)
           (cd tests/interop && toit tls12-client-test.toit)
