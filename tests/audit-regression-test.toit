@@ -301,7 +301,9 @@ test-t1-max-pending-handshakes -> none:
       --handshake-timeout=(Duration --s=5)
   expect-equals 0 srv-cfg.pending-handshakes
 
-  // Start 2 stalled handshakes (clients never send ClientHello).
+  // Start 2 handshakes that stall after the server has answered: the clients
+  // can't send anything after their ClientHello.
+  cli-cfg := ClientConfig --trust-roots=[anchor] --preferred-groups=[GROUP-SECP384R1]
   p1 := TestSocket.pair
   p2 := TestSocket.pair
   s1 := wrap-server-socket_ (p1[1] as TestSocket) srv-cfg
@@ -310,10 +312,15 @@ test-t1-max-pending-handshakes -> none:
   d2 := monitor.Latch
   task:: d1.set (catch: s1.handshake)
   task:: d2.set (catch: s2.handshake)
+  stalled := [p1[0], p2[0]].map: | raw/TestSocket |
+    // The record header and the ClientHello are the first two writes.
+    latch := raw.stall-next-write --n=3
+    task:: catch: (Socket.client raw --config=cli-cfg --server-name="test.local").handshake
+    latch
 
-  // Wait until both handshakes are active.
-  deadline := Time.monotonic-us + 1_000_000
-  while srv-cfg.pending-handshakes < 2 and Time.monotonic-us < deadline:
+  // Wait until the server has sent its flights.
+  deadline := Time.monotonic-us + 5_000_000
+  while ((p1[0] as TestSocket).write-calls_ < 3 or (p2[0] as TestSocket).write-calls_ < 3) and Time.monotonic-us < deadline:
     sleep --ms=5
   expect-equals 2 srv-cfg.pending-handshakes
 
@@ -339,6 +346,7 @@ test-t1-max-pending-handshakes -> none:
   expect (p4[1] as TestSocket).closed_
 
   // Close the 2 stalled clients and confirm pending count drops to 0.
+  stalled.do: (it as monitor.Latch).set null
   (p1[0] as TestSocket).close
   (p2[0] as TestSocket).close
   d1.get
@@ -346,7 +354,7 @@ test-t1-max-pending-handshakes -> none:
   expect-equals 0 srv-cfg.pending-handshakes
 
   // A subsequent real handshake now succeeds.
-  cli-cfg := ClientConfig --trust-roots=[anchor]
+  cli-cfg = ClientConfig --trust-roots=[anchor]
   conns := connected-tls-pair --server-config=srv-cfg --client-config=cli-cfg
   (conns[0] as Socket).close
   (conns[1] as Socket).close

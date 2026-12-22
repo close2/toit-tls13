@@ -13,7 +13,7 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
   - Key exchange: `secp384r1` (`P-384`) with automatic `HelloRetryRequest` when clients omit `secp384r1` from their initial `key_share`.
   - Cipher suites: `TLS_AES_256_GCM_SHA384` (`0x1302`) by default, with opt-in `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) and `TLS_AES_128_GCM_SHA256` (`0x1301`).
   - Certificates: ECDSA `secp384r1` (`ecdsa_secp384r1_sha384`) or `secp521r1` (`ecdsa_secp521r1_sha512`).
-  - Handshake admission control: `--max-pending-handshakes` (default `4`) bounds simultaneously in-progress server handshakes; excess connections are closed immediately without blocking `accept` or allocating handshake state. `--max-concurrent-handshakes` (default `1`) bounds concurrent ECDH/signing operations.
+  - Handshake admission control: `--max-pending-handshakes` (default `4`) bounds simultaneously in-progress server handshakes; if more start, the oldest one that hasn't received its `ClientHello` yet is closed, so silent connections can't lock out other clients. If there is none, the new connection is closed immediately without blocking `accept` or allocating handshake state. `--max-concurrent-handshakes` (default `1`) bounds concurrent ECDH/signing operations.
 - **Client Web PKI profile (`tls13.Socket.client` & `ClientConfig`):**
   - ECDHE groups: `secp256r1`, `secp384r1`, and `secp521r1` (automatic `HelloRetryRequest`).
   - Pure-Toit X.509 v3 chain, validity, constraints, and RFC 6125 SAN verification (including IPv4/IPv6 literals and trailing-dot/case-insensitive DNS names) with curated `WEB-PKI-TRUST-ANCHORS` (~10 KB) or 32-byte SPKI SHA-256 pinning (`--spki-pins`).

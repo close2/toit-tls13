@@ -24,6 +24,7 @@ jobs:
           toit tests/record-test.toit
           toit tests/handshake-pipe-test.toit
           toit tests/audit-regression-test.toit
+          toit tests/server-admission-test.toit
           toit tests/tls12-test.toit
           toit tests/tls12-handshake-test.toit
           toit tests/client-certificate-test.toit
