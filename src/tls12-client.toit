@@ -327,14 +327,7 @@ class Tls12ClientHandshake_:
     cert-hdr := read-header_ hs-reader_
         --expected-type=HS-CERTIFICATE
         --max-len=config_.max-certificate-chain-size
-    certs-der := parse-certificate-body_ cert-hdr.end-offset
-    leaf-spki := verify-certificate-chain certs-der
-        --server-name=server-name_
-        --trust-roots=config_.trust-roots
-        --spki-pins=config_.spki-pins
-        --verify-time=config_.verify-time
-        --allow-unsynced-clock=config_.allow-unsynced-clock
-        --verify-hostname=config_.verify-hostname
+    leaf-spki := read-and-verify-certificates_ cert-hdr.end-offset
 
     // ServerKeyExchange.
     ske-hdr := read-header_ hs-reader_
@@ -392,21 +385,16 @@ class Tls12ClientHandshake_:
         eph = own-eph
       pre-master = compute-ecdh-shared-secret group eph.private-key server-point
 
-      flight := io.Buffer
       if certificate-requested:
         // RFC 5246 Section 7.4.6: without a usable certificate, an empty
         // certificate_list.
-        certificates := client-scheme ? config_.client-certificate.certificates : []
-        cert-message := encode-certificate-message_ certificates
-        transcript_.add-transcript cert-message
-        flight.write cert-message
+        write-handshake-message_
+            encode-certificate-message_ (client-scheme ? config_.client-certificate.certificates : [])
       client-point := encode-ecdh-key-share group eph
       cke-body := ByteArray (1 + client-point.size)
       cke-body[0] = client-point.size
       cke-body.replace 1 client-point
-      cke := encode-handshake-message HS-CLIENT-KEY-EXCHANGE cke-body
-      transcript_.add-transcript cke
-      flight.write cke
+      write-handshake-message_ (encode-handshake-message HS-CLIENT-KEY-EXCHANGE cke-body)
 
       if sh.extended-master-secret:
         // RFC 7627 Section 4: the session hash covers everything up to ClientKeyExchange.
@@ -422,9 +410,7 @@ class Tls12ClientHandshake_:
         BIG-ENDIAN.put-uint16 cv-body 0 client-scheme
         BIG-ENDIAN.put-uint16 cv-body 2 signature.size
         cv-body.replace 4 signature
-        cv := encode-handshake-message HS-CERTIFICATE-VERIFY cv-body
-        transcript_.add-transcript cv
-        flight.write cv
+        write-handshake-message_ (encode-handshake-message HS-CERTIFICATE-VERIFY cv-body)
 
       key-size := aead.key-size
       iv-size := suite_.fixed-iv-size
@@ -441,7 +427,6 @@ class Tls12ClientHandshake_:
       transcript_.add-transcript client-finished
       expected-server-verify := tls12-prf aead master "server finished" transcript_.transcript-hash VERIFY-DATA-SIZE_
 
-      record-writer_.write-plaintext-handshake flight.bytes
       record-writer_.write-change-cipher-spec
       record-writer_.set-tls12-write-keys client-keys --explicit-nonce-size=suite_.explicit-nonce-size
       record-writer_.write-encrypted client-finished --content-type=RECORD-TYPE-HANDSHAKE
@@ -476,6 +461,35 @@ class Tls12ClientHandshake_:
         --server-name=(server-name_.is-empty ? null : server-name_)
         --session-resumed=false
         --is-client=true
+
+  /**
+  Adds the plaintext handshake $message to the transcript and sends it.
+
+  The messages are sent one by one, as collecting the flight would need a
+    second copy of the client's certificates.
+  */
+  write-handshake-message_ message/ByteArray -> none:
+    transcript_.add-transcript message
+    record-writer_.write-plaintext-handshake message
+
+  /**
+  Reads and verifies the server's certificates, and returns a copy of the leaf's
+    `SubjectPublicKeyInfo`.
+
+  This is a separate method so that the certificates (several KB) are garbage
+    when it returns. As a local variable of $run they would stay alive until
+    the end of the handshake.
+  */
+  read-and-verify-certificates_ end-offset/int -> ByteArray:
+    certs-der := parse-certificate-body_ end-offset
+    leaf-spki := verify-certificate-chain certs-der
+        --server-name=server-name_
+        --trust-roots=config_.trust-roots
+        --spki-pins=config_.spki-pins
+        --verify-time=config_.verify-time
+        --allow-unsynced-clock=config_.allow-unsynced-clock
+        --verify-hostname=config_.verify-hostname
+    return leaf-spki.copy
 
   /**
   Reads the next handshake header from $reader, skipping `HelloRequest`
@@ -567,14 +581,17 @@ class Tls12ClientHandshake_:
   static encode-certificate-message_ certificates/List -> ByteArray:
     list-len := 0
     certificates.do: list-len += 3 + (it as ByteArray).size
-    body := ByteArray 3 + list-len
-    BIG-ENDIAN.put-uint24 body 0 list-len
-    pos := 3
+    // Built in place: $encode-handshake-message would copy the certificates.
+    message := ByteArray 4 + 3 + list-len
+    message[0] = HS-CERTIFICATE
+    BIG-ENDIAN.put-uint24 message 1 (3 + list-len)
+    BIG-ENDIAN.put-uint24 message 4 list-len
+    pos := 7
     certificates.do: | der/ByteArray |
-      BIG-ENDIAN.put-uint24 body pos der.size
-      body.replace (pos + 3) der
+      BIG-ENDIAN.put-uint24 message pos der.size
+      message.replace (pos + 3) der
       pos += 3 + der.size
-    return encode-handshake-message HS-CERTIFICATE body
+    return message
 
   /** Parses a TLS 1.2 `Certificate` body (RFC 5246 Section 7.4.2). */
   parse-certificate-body_ end-offset/int -> List:

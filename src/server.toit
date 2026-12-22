@@ -206,6 +206,7 @@ class ServerHandshake_:
     res-master/ByteArray? := null
     res-psk/ByteArray? := null
     single-use-eph/EcKeyPair? := null
+    open-collector/TranscriptCollector_? := null
 
     try:
       return with-timeout config.handshake-timeout:
@@ -214,6 +215,7 @@ class ServerHandshake_:
           throw io.Reader.UNEXPECTED-END-OF-READER
 
         collector := TranscriptCollector_ config.cipher-suites
+        open-collector = collector
         criteria := ClientHelloCriteria
             --configured-suites=config.cipher-suites
             --configured-alpn=config.alpn-protocols
@@ -470,6 +472,8 @@ class ServerHandshake_:
       if resumed-psk: resumed-psk.fill 0
       if res-master: res-master.fill 0
       if res-psk: res-psk.fill 0
+      if open-collector: open-collector.close
+      if key-schedule: key-schedule.drop-transcript
       if is-exception:
         // Traffic secrets were never handed to a socket: wipe all of them.
         if app-secrets: app-secrets.clear

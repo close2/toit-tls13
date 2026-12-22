@@ -241,6 +241,7 @@ class ClientHandshake_:
     res-master/ByteArray? := null
     eph/EcKeyPair? := null
     mfl-code := config.max-fragment-length-code
+    collector/TranscriptCollector_? := null
 
     try:
       return with-timeout config.handshake-timeout:
@@ -254,7 +255,7 @@ class ClientHandshake_:
         offered-ticket/ClientSessionTicket? := select-ticket_ config server-name
         tls12 := config.tls12
         transcript-suites := tls12 ? config.cipher-suites + tls12.aead-suites : config.cipher-suites
-        collector := TranscriptCollector_ transcript-suites
+        collector = TranscriptCollector_ transcript-suites
         offered-signature-algorithms := config.signature-algorithms
         tls12-suite-ids/List? := null
         if tls12:
@@ -284,6 +285,7 @@ class ClientHandshake_:
 
         if offered-ticket:
           ks-psk := KeySchedule offered-ticket.suite
+          ks-psk.drop-transcript  // Only used to derive keys.
           early-secret = ks-psk.derive-early-secret --psk=offered-ticket.psk
           binder-key := ks-psk.derive-binder-key early-secret --external=false
           trunc-end := ch1.psk-truncation-end as int
@@ -504,14 +506,7 @@ class ClientHandshake_:
           else if next-type != HS-CERTIFICATE:
             throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected Certificate or CertificateRequest, got $next-type")
 
-          certs-der := parse-certificate-message-body hs-enc-reader next-end
-          leaf-spki := verify-certificate-chain certs-der
-              --server-name=server-name
-              --trust-roots=config.trust-roots
-              --spki-pins=config.spki-pins
-              --verify-time=config.verify-time
-              --allow-unsynced-clock=config.allow-unsynced-clock
-              --verify-hostname=config.verify-hostname
+          leaf-spki := read-and-verify-certificates_ hs-enc-reader next-end server-name config
           cert-transcript-hash := key-schedule.transcript-hash
 
           cv-hdr := parse-handshake-header hs-enc-reader
@@ -606,6 +601,8 @@ class ClientHandshake_:
       if early-secret: early-secret.fill 0
       if hs-secrets: hs-secrets.clear
       if app-secrets and not is-exception: app-secrets.master-secret.fill 0
+      if collector: collector.close
+      if key-schedule: key-schedule.drop-transcript
       if is-exception:
         // Traffic secrets were never handed to a socket: wipe all of them.
         if app-secrets: app-secrets.clear
@@ -625,6 +622,25 @@ class ClientHandshake_:
     $request (RFC 8446 Section 4.4.2), or an empty `Certificate` if there is no
     $certificate or it can't sign with a scheme the server accepts.
   */
+  /**
+  Reads and verifies the server's certificates, and returns a copy of the leaf's
+    `SubjectPublicKeyInfo`.
+
+  This is a separate method so that the certificates (several KB) are garbage
+    when it returns. As a local variable of $perform they would stay alive
+    until the end of the handshake.
+  */
+  static read-and-verify-certificates_ reader/HandshakeReader end-offset/int server-name/string config/ClientConfig -> ByteArray:
+    certs-der := parse-certificate-message-body reader end-offset
+    leaf-spki := verify-certificate-chain certs-der
+        --server-name=server-name
+        --trust-roots=config.trust-roots
+        --spki-pins=config.spki-pins
+        --verify-time=config.verify-time
+        --allow-unsynced-clock=config.allow-unsynced-clock
+        --verify-hostname=config.verify-hostname
+    return leaf-spki.copy
+
   static send-client-certificate_
       certificate/ClientCertificate?
       request/ParsedCertificateRequest
