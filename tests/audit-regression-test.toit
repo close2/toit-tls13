@@ -35,6 +35,7 @@ main:
   test-t9-tickets-and-config-validation
   test-r1-blocked-write-close-and-fatal-alert
   test-r1-deferred-key-update
+  test-receive-key-limit
   test-m1-max-fragment-length
   test-cork-out-flush
   test-client-negative-handshakes
@@ -889,6 +890,59 @@ test-r1-blocked-write-close-and-fatal-alert -> none:
   writer-done2.get
   c-tls2.close
   s-tls2.close
+
+// ---------------------------------------------------------------------------
+// The per-key record limit is a limit for the sender. The receiver asks for new
+// keys, but doesn't give up on the connection.
+
+test-receive-key-limit -> none:
+  suite := TLS-AES-128-GCM-SHA256
+  new-keys := : TrafficKeys --key=(ByteArray 16: it) --iv=(ByteArray 12: it)
+  records := TestSocket.pair
+  peer-keys := new-keys.call as TrafficKeys
+  reader := RecordReader (records[1] as TestSocket).in suite
+  read-keys := new-keys.call as TrafficKeys
+  reader.set-read-keys read-keys
+  [0, AEAD-HARD-SEQUENCE-LIMIT - 1, AEAD-HARD-SEQUENCE-LIMIT, 1 << 33].do: | seq/int |
+    read-keys.seq_ = seq
+    plain := "hello".to-byte-array + #[RECORD-TYPE-APPLICATION-DATA]
+    header := #[RECORD-TYPE-APPLICATION-DATA, 3, 3, 0, plain.size + 16]
+    encryptor := suite.new-encryptor peer-keys.key (peer-keys.tls12-nonce seq --explicit-nonce=null)
+    (records[0] as TestSocket).out.write header
+    (records[0] as TestSocket).out.write (encryptor.encrypt plain --authenticated-data=header)
+    expect-equals "hello" reader.read-encrypted.read-all.to-string
+    expect-equals (seq >= AEAD-KEY-UPDATE-THRESHOLD) reader.needs-key-update
+
+  bundle := make-server-cert-and-anchor
+  conns := connected-tls-pair
+      --server-config=(ServerConfig --certificate=bundle[0])
+      --client-config=(ClientConfig --trust-roots=[bundle[1]])
+  client := conns[0] as Socket
+  server := conns[1] as Socket
+  transfer := : | from/Socket to/Socket |
+    from.out.write "data"
+    expect-equals "data" to.in.read.to-string
+  transfer.call client server
+  expect-not server.pending-key-update_
+
+  // The client asks for new keys together with its next write, and only once.
+  transfer.call server client  // Also handles the session ticket.
+  client.record-reader_.read-keys_.seq_ = AEAD-KEY-UPDATE-THRESHOLD
+  server.record-writer_.write-keys_.seq_ = AEAD-KEY-UPDATE-THRESHOLD
+  transfer.call client server
+  expect server.pending-key-update_
+  expect client.requested-key-update_
+  old-secret := client.write-secret_
+  transfer.call client server
+  expect-identical old-secret client.write-secret_
+
+  transfer.call server client
+  expect-not client.requested-key-update_
+  expect-equals 1 client.record-reader_.read-keys_.seq_
+  transfer.call client server
+  transfer.call server client
+  client.close
+  server.close
 
 // ---------------------------------------------------------------------------
 // R1: KeyUpdate(update_requested=1) does not block reader while write mutex is held,

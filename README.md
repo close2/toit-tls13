@@ -32,7 +32,7 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
   - `ClientConfig --no-tls12` restricts a client to TLS 1.3 and lets the compiler drop the TLS 1.2 code (about 12.7 KB of a 32-bit image).
 - **Stateless server session resumption:** AES-256-GCM `NewSessionTicket` (`psk_dhe_ke`) bound to SNI and ALPN with zero per-session server RAM.
 - **Browser & peer compatibility:** Middlebox `ChangeCipherSpec`, streaming skip of `X25519MLKEM768`/GREASE shares, solicited-only `EncryptedExtensions`, `ALPN`, RFC 8449 `record_size_limit`, and RFC 6066 `max_fragment_length` (automatically offered by clients when `record-size-limit` is in `512..4096` and `offer-max-fragment-length = true`, so OpenSSL and other peers that ignore `record_size_limit` still cap inbound record sizes; `record_size_limit` takes precedence if both are echoed).
-- **Non-blocking shutdown & KeyUpdate:** `close`, `out.close`, and fatal alerts bound writes with `ALERT-WRITE-TIMEOUT` (2 s) so a stalled peer cannot hang teardown. Peer `KeyUpdate(update_requested)` replies are deferred until the next outgoing application record instead of blocking the reader task on the write mutex.
+- **Non-blocking shutdown & KeyUpdate:** `close`, `out.close`, and fatal alerts bound writes with `ALERT-WRITE-TIMEOUT` (2 s) so a stalled peer cannot hang teardown. The keys of both directions are updated after 2^24 records (for received records by asking the peer together with the next write). Peer `KeyUpdate(update_requested)` replies are deferred until the next outgoing application record instead of blocking the reader task on the write mutex.
 
 ## Memory Bounds
 
