@@ -100,6 +100,9 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   active-record_/DecryptedRecord? := null
   handshake-frag-buffer_/ByteArray? := null
 
+  // The `no-delay` value for the raw socket after the handshake. Only set during the handshake.
+  no-delay-after-handshake_/bool? := null
+
   corked_/bool := false
   cork-buf_/ByteArray? := null
   cork-len_/int := 0
@@ -194,14 +197,15 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       if closed_:
         throw "CONNECTION_CLOSED"
 
-      prev-no-delay := raw-socket_.no-delay
+      no-delay-after-handshake_ = raw-socket_.no-delay
       catch: raw-socket_.no-delay = true
       session/HandshakeSession? := null
       try:
         res := handshake-runner_.call raw-socket_ allow-empty-eof
         if res: session = res as HandshakeSession
       finally: | is-exception _ |
-        catch: raw-socket_.no-delay = prev-no-delay
+        catch: raw-socket_.no-delay = no-delay-after-handshake_
+        no-delay-after-handshake_ = null
         if is-exception:
           critical-do --no-respect-deadline:
             close-resources_
@@ -226,6 +230,12 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       new-session-ticket-handler_ = session.new-session-ticket-handler
       tls12-suite_ = session.tls12-suite
       handshake-completed_ = true
+      if closed_:
+        // Closed by another task. The handshake didn't notice, because it didn't
+        // need the TCP socket anymore. Wipe the keys that were just installed.
+        critical-do --no-respect-deadline:
+          close-resources_
+        throw "CONNECTION_CLOSED"
       return true
     return false
 
@@ -544,9 +554,16 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     return raw-socket_.peer-address
 
   no-delay -> bool:
-    return not corked_ and raw-socket_.no-delay
+    if corked_: return false
+    if no-delay-after-handshake_ != null: return no-delay-after-handshake_
+    return raw-socket_.no-delay
 
   no-delay= value/bool -> none:
+    if no-delay-after-handshake_ != null:
+      // Nothing is corked yet, and the handshake itself wants its messages sent immediately.
+      no-delay-after-handshake_ = value
+      corked_ = not value
+      return
     if not value:
       corked_ = true
       raw-socket_.no-delay = false
