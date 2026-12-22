@@ -54,8 +54,11 @@ class ServerConfig:
   Maximum number of handshakes in progress at the same time.
 
   Each pending handshake holds record buffers, transcript hashers and its flight
-    buffer for up to $handshake-timeout. Connections that start a handshake while
-    this many are pending are closed immediately (without blocking `accept`).
+    buffer for up to $handshake-timeout. If this many are pending when another
+    connection starts its handshake, the oldest one that still waits for its
+    `ClientHello` is closed. This way, connections that don't send anything
+    (like the preconnects of browsers) can't lock out other clients. If there
+    is none, the new connection is closed immediately (without blocking `accept`).
   */
   max-pending-handshakes/int
   /** Whether $RecordReader rejects unauthenticated TCP `FIN` without `close_notify`. */
@@ -66,7 +69,8 @@ class ServerConfig:
   ticket-sealer_/TicketSealer
   cached-eph-key_/EcKeyPair? := null
   cached-eph-expires-us_/int := 0
-  pending-handshakes_/int := 0
+  // The $PendingHandshake_ objects, oldest first.
+  pending-handshakes_/List := []
 
   constructor
       --.certificate
@@ -100,16 +104,30 @@ class ServerConfig:
 
   /** Number of handshakes currently in progress. */
   pending-handshakes -> int:
-    return pending-handshakes_
+    return pending-handshakes_.size
 
-  // Tasks are cooperatively scheduled, so the check-and-increment cannot race.
-  try-begin-handshake_ -> bool:
-    if pending-handshakes_ >= max-pending-handshakes: return false
-    pending-handshakes_++
-    return true
+  /**
+  Registers a new handshake on the $raw-socket.
 
-  end-handshake_ -> none:
-    pending-handshakes_--
+  If too many handshakes are pending, sheds the oldest one that still waits for
+    its `ClientHello`. Returns `null` if there is none.
+  */
+  // Tasks are cooperatively scheduled, and nothing yields before the list is
+  // updated, so this cannot race.
+  try-begin-handshake_ raw-socket/tcp.Socket -> PendingHandshake_?:
+    shed/PendingHandshake_? := null
+    if pending-handshakes_.size >= max-pending-handshakes:
+      pending-handshakes_.do: | pending/PendingHandshake_ |
+        if not shed and pending.is-waiting-for-client: shed = pending
+      if not shed: return null
+      pending-handshakes_.remove shed
+    result := PendingHandshake_ raw-socket
+    pending-handshakes_.add result
+    if shed: shed.shed
+    return result
+
+  end-handshake_ handshake/PendingHandshake_ -> none:
+    pending-handshakes_.remove handshake
 
   /**
   Returns an ephemeral `secp384r1` key pair (safe across concurrent tasks).
@@ -138,13 +156,34 @@ class ServerConfig:
         --max-lifetime=ticket-lifetime
         --binding=(TicketSealer.binding --server-name=server-name --alpn=alpn)
 
+/** A server handshake in progress. */
+class PendingHandshake_:
+  raw-socket_/tcp.Socket
+  /**
+  Whether the client hasn't sent its complete `ClientHello` yet (including the
+    second one after a `HelloRetryRequest`).
+
+  Until then the client hasn't invested anything, and neither has the server.
+  */
+  is-waiting-for-client/bool := true
+  /** Whether the handshake was given up in favor of a newer connection. */
+  is-shed/bool := false
+
+  constructor .raw-socket_:
+
+  /** Closes the connection, which wakes the task that waits for the client. */
+  shed -> none:
+    is-shed = true
+    catch: raw-socket_.close
+
 /**
 TLS 1.3 `net.tcp.ServerSocket` wrapper suitable for `http.Server.listen`.
 
 `accept` returns a lazy $Socket immediately without blocking the accept loop;
   each connection performs its handshake when first read or written. At most
-  $ServerConfig.max-pending-handshakes handshakes run at the same time; excess
-  connections are closed as soon as their handshake would start.
+  $ServerConfig.max-pending-handshakes handshakes run at the same time; for excess
+  connections either the connection itself, or an older one that hasn't sent its
+  `ClientHello` yet is closed.
 */
 class ServerSocket implements tcp.ServerSocket:
   tcp-server-socket_/tcp.ServerSocket
@@ -178,20 +217,26 @@ class ServerHandshake_:
       raw-socket/tcp.Socket
       config/ServerConfig
       --allow-empty-eof/bool=false -> HandshakeSession?:
-    if not config.try-begin-handshake_:
+    pending := config.try-begin-handshake_ raw-socket
+    if not pending:
       // Over the pending-handshake budget: shed the connection without
       // allocating any handshake state.
       catch: raw-socket.close
       if allow-empty-eof: return null
       throw "TOO_MANY_PENDING_HANDSHAKES"
     try:
-      return perform_ raw-socket config --allow-empty-eof=allow-empty-eof
+      catch --unwind=(: not pending.is-shed):
+        return perform_ raw-socket config pending --allow-empty-eof=allow-empty-eof
+      // Shed while waiting for the client.
+      if allow-empty-eof: return null
+      throw "TOO_MANY_PENDING_HANDSHAKES"
     finally:
-      config.end-handshake_
+      config.end-handshake_ pending
 
   static perform_
       raw-socket/tcp.Socket
       config/ServerConfig
+      pending/PendingHandshake_
       --allow-empty-eof/bool -> HandshakeSession?:
     fallback-suite := config.cipher-suites.first as CipherSuite
     record-reader := RecordReader raw-socket.in fallback-suite --require-close-notify=config.require-close-notify
@@ -286,6 +331,8 @@ class ServerHandshake_:
           ch = ch2
         else:
           record-reader.allow-ccs = true
+
+        pending.is-waiting-for-client = false
 
         // Check stateless PSK resumption (psk_dhe_ke only).
         selected-psk-index/int? := null
