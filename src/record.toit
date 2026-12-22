@@ -441,6 +441,8 @@ class RecordReader:
   tls12-explicit-nonce-size_/int? := null
   ccs-count_/int := 0
   control-record-count_/int := 0
+  // Whether $read-encrypted waits for a record of which it hasn't consumed anything yet.
+  waiting-for-record_/bool := false
 
   constructor .reader_ .suite_ --.require-close-notify=true:
 
@@ -476,6 +478,17 @@ class RecordReader:
   /** Returns `true` if the peer sent `close_notify`. */
   is-peer-closed -> bool:
     return peer-closed_
+
+  /**
+  Whether an interrupted $read-encrypted can simply be called again.
+
+  This is the case if it was interrupted (by a timeout or by canceling the
+    task) before it consumed any byte of a record. After that, the already
+    consumed part of the record is lost, and the stream can't be decrypted
+    anymore.
+  */
+  is-resumable -> bool:
+    return waiting-for-record_
 
   /** Tracks consecutive non-payload control records and aborts floods. */
   note-control-record -> none:
@@ -591,12 +604,14 @@ class RecordReader:
     if tls12-explicit-nonce-size_ != null: return read-encrypted-tls12_ keys
 
     while true:
+      waiting-for-record_ = true
       if not reader_.try-ensure-buffered 1:
         if peer-closed_ or not require-close-notify:
           return null
         throw io.Reader.UNEXPECTED-END-OF-READER
       if not reader_.try-ensure-buffered RECORD-HEADER-SIZE:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated TLS record header")
+      waiting-for-record_ = false
       header := reader_.read-bytes RECORD-HEADER-SIZE
       record-type := header[0]
       version := BIG-ENDIAN.uint16 header 1
@@ -710,12 +725,14 @@ class RecordReader:
     explicit-size := tls12-explicit-nonce-size_ as int
     tag-size := suite_.tag-size
     while true:
+      waiting-for-record_ = true
       if not reader_.try-ensure-buffered 1:
         if peer-closed_ or not require-close-notify:
           return null
         throw io.Reader.UNEXPECTED-END-OF-READER
       if not reader_.try-ensure-buffered RECORD-HEADER-SIZE:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated TLS record header")
+      waiting-for-record_ = false
       header := reader_.read-bytes RECORD-HEADER-SIZE
       record-type := header[0]
       version := BIG-ENDIAN.uint16 header 1

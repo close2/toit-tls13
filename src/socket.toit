@@ -66,6 +66,11 @@ When `no-delay = false` is set, writes are coalesced ("corked") up to 1024 bytes
 `close`, `out.close` and fatal alerts are best effort: if the peer stopped
   reading, the `close_notify` or alert write is abandoned after
   $ALERT-WRITE-TIMEOUT and the TCP socket is closed anyway.
+
+A read that is interrupted by a timeout or by canceling the task while it waits
+  for data leaves the connection intact. If a part of a TLS record has already
+  been received, or if the handshake or a write is interrupted, the connection
+  is closed, since there is no way to continue.
 */
 class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   static CORK-SIZE_ ::= 1024
@@ -277,10 +282,14 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     finally: | is-exception exception |
       if is-exception:
         exc := exception.value
-        if exc is TlsAlertException and not (exc as TlsAlertException).from-peer:
-          send-fatal-alert_ (exc as TlsAlertException).description
-        critical-do --no-respect-deadline:
-          close-resources_
+        interrupted := exc == DEADLINE-EXCEEDED-ERROR or exc == CANCELED-ERROR
+        // Like for a TCP socket, giving up on waiting for data doesn't affect
+        // the connection. In the middle of a record there is no way to resume.
+        if not (interrupted and record-reader_ and record-reader_.is-resumable):
+          if exc is TlsAlertException and not (exc as TlsAlertException).from-peer:
+            send-fatal-alert_ (exc as TlsAlertException).description
+          critical-do --no-respect-deadline:
+            close-resources_
 
   handle-post-handshake-bytes_ data/ByteArray -> none:
     if data.size == 0:
