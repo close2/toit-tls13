@@ -36,7 +36,7 @@ RECORD-HEADER-SIZE ::= 5
 
 /** AES-GCM per-key record threshold before triggering automatic `KeyUpdate` (RFC 8446 Section 5.5). */
 AEAD-KEY-UPDATE-THRESHOLD ::= 1 << 24
-/** Hard AES-GCM per-key sequence cap (`< 2^24.5`, RFC 8446 Section 5.5). */
+/** Hard AES-GCM per-key sequence cap for sent records (`< 2^24.5`, RFC 8446 Section 5.5). */
 AEAD-HARD-SEQUENCE-LIMIT ::= 23_700_000
 
 // ---------------------------------------------------------------------------

@@ -54,7 +54,8 @@ class TrafficKeys:
     return seq_ >= AEAD-KEY-UPDATE-THRESHOLD
 
   /**
-  Computes the 12-byte AEAD per-record nonce `iv XOR uint64_be(seq++)`.
+  Computes the 12-byte AEAD per-record nonce `iv XOR uint64_be(seq++)` for a
+    record that we encrypt.
   */
   next-nonce -> ByteArray:
     if not iv_: throw "TRAFFIC_KEYS_CLEARED"
@@ -66,6 +67,17 @@ class TrafficKeys:
       shift := (7 - it) * 8
       nonce[4 + it] ^= (seq >> shift) & 0xff
     return nonce
+
+  /**
+  Computes the same nonce as $next-nonce for a record that the peer encrypted.
+
+  The $AEAD-HARD-SEQUENCE-LIMIT is a limit for the sender: it keeps the
+    ciphertexts of one key indistinguishable from random data. Refusing to
+    decrypt further records doesn't undo that a peer exceeds it, and many peers
+    never update their keys on their own. See $RecordReader.needs-key-update.
+  */
+  next-read-nonce -> ByteArray:
+    return tls12-nonce next-sequence --explicit-nonce=null
 
   /**
   Returns the current 64-bit record sequence number and increments it.
@@ -446,6 +458,14 @@ class RecordReader:
     set-read-keys keys
     tls12-explicit-nonce-size_ = explicit-nonce-size
 
+  /**
+  Returns `true` when the peer has used its key for so many records that it
+    should be asked for a `KeyUpdate`.
+  */
+  needs-key-update -> bool:
+    // TLS 1.2 has no KeyUpdate.
+    return read-keys_ != null and tls12-explicit-nonce-size_ == null and read-keys_.needs-key-update
+
   /** Enforces RFC 8449 `record_size_limit` on decrypted incoming records. */
   set-local-record-size-limit limit/int -> none:
     local-record-size-limit_ = limit
@@ -625,7 +645,7 @@ class RecordReader:
         throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Encrypted record exceeds max_fragment_length")
 
       ciphertext-len := wire-len - suite_.tag-size
-      nonce := keys.next-nonce
+      nonce := keys.next-read-nonce
       decryptor := suite_.new-decryptor keys.key nonce
       slices := []
       try:

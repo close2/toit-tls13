@@ -110,6 +110,8 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   // Set by the reader when the peer sent KeyUpdate(update_requested); the reply is
   // sent under $write-mutex_ before our next application data record.
   pending-key-update_/bool := false
+  // Whether we asked the peer for new keys, and it hasn't switched to them yet.
+  requested-key-update_/bool := false
 
   /**
   Creates a TLS 1.3 socket wrapping $raw-socket_ with a custom $handshake-runner_
@@ -351,6 +353,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     next-read := key-schedule_.derive-next-application-secret read-secret_
     read-secret_.fill 0
     read-secret_ = next-read
+    requested-key-update_ = false
     record-reader_.set-read-keys (TrafficKeys.from-secret suite_ read-secret_)
 
     if req == 1 and not write-closed_ and not closed_:
@@ -429,10 +432,15 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       from/int
       to/int
       --content-type/int=RECORD-TYPE-APPLICATION-DATA -> int:
-    if record-writer_.needs-key-update or (pending-key-update_ and content-type == RECORD-TYPE-APPLICATION-DATA):
-      // Our own KeyUpdate(update_not_requested) also answers a pending peer request.
+    // A connection that only receives data doesn't get here. It continues with the old
+    // keys, since the reader task must not block on a write.
+    request-update := record-reader_.needs-key-update and not requested-key-update_
+    if record-writer_.needs-key-update
+        or ((pending-key-update_ or request-update) and content-type == RECORD-TYPE-APPLICATION-DATA):
+      // Our own KeyUpdate also answers a pending peer request.
       pending-key-update_ = false
-      ku := build-key-update --request-update=false
+      if request-update: requested-key-update_ = true
+      ku := build-key-update --request-update=request-update
       record-writer_.write-encrypted ku --content-type=RECORD-TYPE-HANDSHAKE
       rotate-write-keys-locked_
     return record-writer_.write-encrypted data from to --content-type=content-type
