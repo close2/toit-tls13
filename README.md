@@ -17,6 +17,7 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
 - **Client Web PKI profile (`tls13.Socket.client` & `ClientConfig`):**
   - ECDHE groups: `secp256r1`, `secp384r1`, and `secp521r1` (automatic `HelloRetryRequest`).
   - Pure-Toit X.509 v3 chain, validity, constraints, and RFC 6125 SAN verification (including IPv4/IPv6 literals and trailing-dot/case-insensitive DNS names) with curated `WEB-PKI-TRUST-ANCHORS` (~10 KB) or 32-byte SPKI SHA-256 pinning (`--spki-pins`).
+  - Certificates with a `NameConstraints` extension are rejected, even if it is not critical, as the constraints are not implemented. This mostly concerns private and enterprise CAs.
   - **SPKI pinning semantics:** Passing `--spki-pins` *without* `--trust-roots` defaults `trust-roots` to `[]` (**pins-only** mode): the leaf or a validly signed CA certificate in the chain must match a pin, and no Web PKI anchor is required. Pass `--trust-roots=tls13.WEB-PKI-TRUST-ANCHORS` (or custom anchors) together with `--spki-pins` to require both an anchored chain and a pin match.
   - Signatures: ECDSA `P-256`/`P-384`/`P-521`, RSA PKCS#1 v1.5 (CA chains via `crypto.rsa`), and RSA-PSS (`0x0804`/`0x0805`/`0x0806`) accelerated via the Toit SDK `bignum.mod-exp` (mbedTLS MPI) primitive (public exponent bounded to `<= 2^17 + 1`).
   - Stateless `ClientSessionTicket` resumption (`psk_dhe_ke`).

@@ -229,6 +229,8 @@ test-x509-chains tmp/string -> none:
     "-CAcreateserial", "-out", bad-leaf-cert, "-days", "5", "-sha256", "-extfile", leaf-ext,
   ]
   bad-leaf-der := (parse-pem-certificates (file.read-contents bad-leaf-cert).to-string).first as ByteArray
+  // The certificate is newer than $now, and may only be valid from the next second on.
+  now = Time.now.s-since-epoch
   expect-alert ALERT-BAD-CERTIFICATE:
     verify-certificate-chain [bad-leaf-der, leaf-der, int-der] --server-name="bad.example.com" --trust-roots=anchors --now-epoch-s=now
 
