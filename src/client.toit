@@ -9,6 +9,7 @@ import net.tcp
 
 import .alert
 import .cipher-suite
+import .client-certificate show ClientCertificate
 import .constant-time show constant-time-equals
 import .constants
 import .handshake-codec
@@ -148,6 +149,11 @@ class ClientConfig:
     downgraded (RFC 8446 Section 4.1.3).
   */
   tls12/Tls12Config?
+  /**
+  Certificate and key to authenticate the client with if the server asks for
+    one (mutual TLS), or `null` to send no certificate.
+  */
+  client-certificate/ClientCertificate?
 
   constructor
       --.cipher-suites=DEFAULT-CLIENT-CIPHER-SUITES
@@ -167,7 +173,8 @@ class ClientConfig:
       --.require-close-notify=false
       --.offer-max-fragment-length=true
       --tls12/bool=true
-      --tls12-config/Tls12Config?=null:
+      --tls12-config/Tls12Config?=null
+      --.client-certificate=null:
     if cipher-suites.is-empty:
       throw "INVALID_ARGUMENT: cipher-suites must not be empty"
     cipher-suites.do:
@@ -234,6 +241,7 @@ class ClientHandshake_:
     res-master/ByteArray? := null
     eph/EcKeyPair? := null
     mfl-code := config.max-fragment-length-code
+    collector/TranscriptCollector_? := null
 
     try:
       return with-timeout config.handshake-timeout:
@@ -247,7 +255,7 @@ class ClientHandshake_:
         offered-ticket/ClientSessionTicket? := select-ticket_ config server-name
         tls12 := config.tls12
         transcript-suites := tls12 ? config.cipher-suites + tls12.aead-suites : config.cipher-suites
-        collector := TranscriptCollector_ transcript-suites
+        collector = TranscriptCollector_ transcript-suites
         offered-signature-algorithms := config.signature-algorithms
         tls12-suite-ids/List? := null
         if tls12:
@@ -277,6 +285,7 @@ class ClientHandshake_:
 
         if offered-ticket:
           ks-psk := KeySchedule offered-ticket.suite
+          ks-psk.drop-transcript  // Only used to derive keys.
           early-secret = ks-psk.derive-early-secret --psk=offered-ticket.psk
           binder-key := ks-psk.derive-binder-key early-secret --external=false
           trunc-end := ch1.psk-truncation-end as int
@@ -479,7 +488,7 @@ class ClientHandshake_:
           record-writer.apply-peer-record-size-limit (mfl-bytes + 1)
           record-reader.set-local-max-fragment-length mfl-bytes
 
-        cert-request-ctx/ByteArray? := null
+        cert-request/ParsedCertificateRequest? := null
         pre-finished-hash/ByteArray? := null
 
         if using-psk:
@@ -489,7 +498,7 @@ class ClientHandshake_:
           next-type := next-hdr.msg-type
           next-end := next-hdr.end-offset
           if next-type == HS-CERTIFICATE-REQUEST:
-            cert-request-ctx = parse-certificate-request-body hs-enc-reader next-end
+            cert-request = parse-certificate-request-body hs-enc-reader next-end
             cert-hdr := parse-handshake-header hs-enc-reader
                 --expected-type=HS-CERTIFICATE
                 --max-len=config.max-certificate-chain-size
@@ -497,14 +506,7 @@ class ClientHandshake_:
           else if next-type != HS-CERTIFICATE:
             throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected Certificate or CertificateRequest, got $next-type")
 
-          certs-der := parse-certificate-message-body hs-enc-reader next-end
-          leaf-spki := verify-certificate-chain certs-der
-              --server-name=server-name
-              --trust-roots=config.trust-roots
-              --spki-pins=config.spki-pins
-              --verify-time=config.verify-time
-              --allow-unsynced-clock=config.allow-unsynced-clock
-              --verify-hostname=config.verify-hostname
+          leaf-spki := read-and-verify-certificates_ hs-enc-reader next-end server-name config
           cert-transcript-hash := key-schedule.transcript-hash
 
           cv-hdr := parse-handshake-header hs-enc-reader
@@ -542,10 +544,8 @@ class ClientHandshake_:
         if not sent-ccs:
           record-writer.write-change-cipher-spec
 
-        if cert-request-ctx != null:
-          empty-cert := build-empty-client-certificate cert-request-ctx
-          key-schedule.add-transcript empty-cert
-          record-writer.write-handshake-flight empty-cert
+        if cert-request != null:
+          send-client-certificate_ config.client-certificate cert-request key-schedule record-writer
 
         client-fin-data := key-schedule.compute-finished-verify-data
             --base-key=hs-secrets.client-traffic-secret
@@ -601,6 +601,8 @@ class ClientHandshake_:
       if early-secret: early-secret.fill 0
       if hs-secrets: hs-secrets.clear
       if app-secrets and not is-exception: app-secrets.master-secret.fill 0
+      if collector: collector.close
+      if key-schedule: key-schedule.drop-transcript
       if is-exception:
         // Traffic secrets were never handed to a socket: wipe all of them.
         if app-secrets: app-secrets.clear
@@ -614,6 +616,51 @@ class ClientHandshake_:
           write-alert-best-effort record-writer ALERT-LEVEL-FATAL ALERT-HANDSHAKE-FAILURE
         record-writer.close
         record-reader.close
+
+  /**
+  Sends the client's `Certificate` and `CertificateVerify` in response to the
+    $request (RFC 8446 Section 4.4.2), or an empty `Certificate` if there is no
+    $certificate or it can't sign with a scheme the server accepts.
+  */
+  /**
+  Reads and verifies the server's certificates, and returns a copy of the leaf's
+    `SubjectPublicKeyInfo`.
+
+  This is a separate method so that the certificates (several KB) are garbage
+    when it returns. As a local variable of $perform they would stay alive
+    until the end of the handshake.
+  */
+  static read-and-verify-certificates_ reader/HandshakeReader end-offset/int server-name/string config/ClientConfig -> ByteArray:
+    certs-der := parse-certificate-message-body reader end-offset
+    leaf-spki := verify-certificate-chain certs-der
+        --server-name=server-name
+        --trust-roots=config.trust-roots
+        --spki-pins=config.spki-pins
+        --verify-time=config.verify-time
+        --allow-unsynced-clock=config.allow-unsynced-clock
+        --verify-hostname=config.verify-hostname
+    return leaf-spki.copy
+
+  static send-client-certificate_
+      certificate/ClientCertificate?
+      request/ParsedCertificateRequest
+      key-schedule/KeySchedule
+      record-writer/RecordWriter -> none:
+    scheme := certificate ? (certificate.select-tls13-scheme request.signature-algorithms) : null
+    if not scheme:
+      empty-cert := build-empty-client-certificate request.context
+      key-schedule.add-transcript empty-cert
+      record-writer.write-handshake-flight empty-cert
+      return
+    write-certificate-message
+        --certificates=certificate.certificates
+        --key-schedule=key-schedule
+        --record-writer=record-writer
+        --context=request.context
+    signature := certificate.sign-tls13 scheme key-schedule.transcript-hash
+    cv := build-certificate-verify --signature-scheme=scheme --signature=signature
+    key-schedule.add-transcript cv
+    record-writer.write-handshake-flight cv
 
   static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
     rec := record-reader.read-encrypted

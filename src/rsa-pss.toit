@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import bignum
+import crypto
 import crypto.sha show Sha256 Sha384 Sha512
 import encoding.hex
 
@@ -288,16 +289,176 @@ Computes `base^exp mod modulus` with the SDK's mbedTLS-backed `bignum` primitive
   returning a big-endian result left-padded to `modulus.size` bytes.
 */
 rsa-mod-pow_ base/ByteArray exp/ByteArray modulus/ByteArray -> ByteArray:
-  result := bignum.mod-exp
-      bignum.Bignum.with-bytes false base
-      bignum.Bignum.with-bytes false exp
-      bignum.Bignum.with-bytes false modulus
+  result := bignum.mod-exp (bn_ base) (bn_ exp) (bn_ modulus)
+  return bn-to-bytes_ result modulus.size
+
+bn_ bytes/ByteArray -> bignum.Bignum:
+  return bignum.Bignum.with-bytes false bytes
+
+/** Encodes the non-negative $value as $size big-endian bytes. */
+bn-to-bytes_ value/bignum.Bignum size/int -> ByteArray:
   // `stringify` is "0x" followed by the even-length hex of the magnitude.
-  raw := hex.decode result.stringify[2..]
+  raw := hex.decode value.stringify[2..]
   start := 0
   while start < raw.size and raw[start] == 0: start++
   significant := raw.size - start
-  if significant > modulus.size: throw "RSA_MODEXP_OVERFLOW"
-  out := ByteArray modulus.size
-  out.replace (modulus.size - significant) raw start raw.size
+  if significant > size: throw "RSA_MODEXP_OVERFLOW"
+  out := ByteArray size
+  out.replace (size - significant) raw start raw.size
   return out
+
+/**
+Signs $message with `RSASSA-PSS` (RFC 8017 Section 8.1.1), using MGF1 with
+  the same hash and a salt as long as the hash, as TLS 1.3 requires
+  (RFC 8446 Section 4.2.3).
+
+The $private-key-der is a PKCS#1 `RSAPrivateKey` or a PKCS#8
+  `PrivateKeyInfo`, as in `crypto.rsa.RsaKey.der`.
+*/
+sign-rsa-pss private-key-der/ByteArray message/ByteArray --hash-bits/int -> ByteArray:
+  if (hash-byte-length_ hash-bits) < 0: throw "UNSUPPORTED_HASH_BITS: $hash-bits"
+  return sign-rsa-pss-digest private-key-der (hash-bytes_ hash-bits message) --hash-bits=hash-bits
+
+/**
+Variant of $sign-rsa-pss that takes the $digest (`Hash(M)`) of the message.
+*/
+sign-rsa-pss-digest private-key-der/ByteArray digest/ByteArray --hash-bits/int -> ByteArray:
+  h-len := hash-byte-length_ hash-bits
+  if h-len < 0: throw "UNSUPPORTED_HASH_BITS: $hash-bits"
+  if digest.size != h-len: throw "INVALID_ARGUMENT: digest size"
+  key := RsaPrivateKey_.parse private-key-der
+  em := emsa-pss-encode_ digest (key.mod-bits - 1) hash-bits (crypto.random --size=h-len)
+  m := ByteArray key.modulus.size
+  m.replace (m.size - em.size) em
+  return key.sign-raw m
+
+/**
+Computes `EMSA-PSS-ENCODE(M, emBits)` per RFC 8017 Section 9.1.1, given
+  $m-hash, the hash of `M`.
+*/
+emsa-pss-encode_ m-hash/ByteArray em-bits/int hash-bits/int salt/ByteArray -> ByteArray:
+  h-len := m-hash.size
+  s-len := salt.size
+  em-len := (em-bits + 7) >> 3
+  if em-len < h-len + s-len + 2: throw "RSA_KEY_TOO_SMALL"
+  m-prime := ByteArray (8 + h-len + s-len)
+  m-prime.replace 8 m-hash
+  m-prime.replace (8 + h-len) salt
+  h := hash-bytes_ hash-bits m-prime
+
+  db-len := em-len - h-len - 1
+  db := ByteArray db-len
+  db[db-len - s-len - 1] = 0x01
+  db.replace (db-len - s-len) salt
+  db-mask := mgf1_ h db-len hash-bits h-len
+  db-len.repeat: db[it] ^= db-mask[it]
+  unused-bits := 8 * em-len - em-bits
+  db[0] &= 0xff >> unused-bits
+
+  em := ByteArray em-len
+  em.replace 0 db
+  em.replace db-len h
+  em[em-len - 1] = 0xbc
+  return em
+
+/**
+An RSA private key with the CRT parameters of a PKCS#1 `RSAPrivateKey`
+  (RFC 8017 Appendix A.1.2).
+*/
+class RsaPrivateKey_:
+  modulus/ByteArray
+  exponent/ByteArray
+  p/ByteArray
+  q/ByteArray
+  dp/ByteArray
+  dq/ByteArray
+  q-inv/ByteArray
+  mod-bits/int
+
+  constructor --.modulus --.exponent --.p --.q --.dp --.dq --.q-inv:
+    mod-bits = (RsaPublicKey modulus exponent).mod-bits
+
+  static parse der/ByteArray -> RsaPrivateKey_:
+    key/RsaPrivateKey_? := null
+    err := catch --unwind=(: is-unrecoverable-error it):
+      seq := read-sequence_ der
+      version := seq.read-integer-bytes
+      if seq.peek-tag == 0x30:
+        // PKCS#8 PrivateKeyInfo (RFC 5208 Section 5) wrapping an RSAPrivateKey.
+        if version != #[0]: throw "UNSUPPORTED_PKCS8_VERSION"
+        alg := seq.read-child 0x30
+        if alg.read-oid != OID-RSA-ENCRYPTION: throw "NOT_RSA"
+        seq = read-sequence_ (seq.read-value 0x04)
+        version = seq.read-integer-bytes
+      // Only two-prime keys (version 0) are supported.
+      if version != #[0]: throw "UNSUPPORTED_RSA_KEY_VERSION"
+      n := seq.read-integer-bytes
+      e := seq.read-integer-bytes
+      seq.skip 0x02  // The private exponent; the CRT parameters are used instead.
+      key = RsaPrivateKey_
+          --modulus=n
+          --exponent=e
+          --p=seq.read-integer-bytes
+          --q=seq.read-integer-bytes
+          --dp=seq.read-integer-bytes
+          --dq=seq.read-integer-bytes
+          --q-inv=seq.read-integer-bytes
+      if key.mod-bits < 2048 or key.mod-bits > 4096: throw "RSA_UNSUPPORTED_SIZE"
+    if err: throw "INVALID_RSA_PRIVATE_KEY: $err"
+    return key
+
+  static read-sequence_ der/ByteArray -> DerReader:
+    root := DerReader der
+    seq := root.read-child 0x30
+    if root.has-more: throw "TRAILING"
+    return seq
+
+  /**
+  Computes `m^d mod n` for the $m-bytes (smaller than the modulus) with the
+    CRT parameters.
+
+  Like mbedTLS, this blinds both the base and the exponents against timing
+    side channels, and checks the result with the public key before
+    returning it, so that a fault never leaks the key.
+  */
+  sign-raw m-bytes/ByteArray -> ByteArray:
+    n := bn_ modulus
+    e := bn_ exponent
+    p-bn := bn_ p
+    q-bn := bn_ q
+    m := bn_ m-bytes
+
+    // Base blinding: sign m * r^e, then multiply the result by r^-1.
+    r := (bn_ (crypto.random --size=modulus.size)) % n
+    if r == 0: r = bn_ #[2]
+    blinded := (m * (bignum.mod-exp r e n)) % n
+    // r^-1 mod p is r^(p-2) mod p (Fermat), likewise for q.
+    r-inv := crt_ (bignum.mod-exp (r % p-bn) (p-bn - 2) p-bn) (bignum.mod-exp (r % q-bn) (q-bn - 2) q-bn)
+
+    // Exponent blinding: d_p + k * (p - 1) gives the same result mod p.
+    dp-blinded := (bn_ dp) + (bn_ (crypto.random --size=8)) * (p-bn - 1)
+    dq-blinded := (bn_ dq) + (bn_ (crypto.random --size=8)) * (q-bn - 1)
+    s1 := bignum.mod-exp (blinded % p-bn) dp-blinded p-bn
+    s2 := bignum.mod-exp (blinded % q-bn) dq-blinded q-bn
+    s := ((crt_ s1 s2) * r-inv) % n
+
+    if not (bignum.mod-exp s e n) == m: throw "RSA_SIGNATURE_CHECK_FAILED"
+    return bn-to-bytes_ s modulus.size
+
+  /** Combines $a (mod p) and $b (mod q) into the value mod n (Garner). */
+  crt_ a/bignum.Bignum b/bignum.Bignum -> bignum.Bignum:
+    p-bn := bn_ p
+    // Both terms are in [0, p), so the sum is positive.
+    diff := (a + p-bn - (b % p-bn)) % p-bn
+    h := ((bn_ q-inv) * diff) % p-bn
+    return b + h * (bn_ q)
+
+/**
+Whether the RSA private key $private-key-der belongs to the public key in
+  $spki-der.
+*/
+rsa-private-key-matches-spki private-key-der/ByteArray spki-der/ByteArray -> bool:
+  public := RsaPublicKey.from-spki spki-der
+  if not public: return false
+  private := RsaPrivateKey_.parse private-key-der
+  return private.modulus == public.modulus and private.exponent == public.exponent

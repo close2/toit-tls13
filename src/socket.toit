@@ -66,6 +66,11 @@ When `no-delay = false` is set, writes are coalesced ("corked") up to 1024 bytes
 `close`, `out.close` and fatal alerts are best effort: if the peer stopped
   reading, the `close_notify` or alert write is abandoned after
   $ALERT-WRITE-TIMEOUT and the TCP socket is closed anyway.
+
+A read that is interrupted by a timeout or by canceling the task while it waits
+  for data leaves the connection intact. If a part of a TLS record has already
+  been received, or if the handshake or a write is interrupted, the connection
+  is closed, since there is no way to continue.
 */
 class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   static CORK-SIZE_ ::= 1024
@@ -100,6 +105,9 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   active-record_/DecryptedRecord? := null
   handshake-frag-buffer_/ByteArray? := null
 
+  // The `no-delay` value for the raw socket after the handshake. Only set during the handshake.
+  no-delay-after-handshake_/bool? := null
+
   corked_/bool := false
   cork-buf_/ByteArray? := null
   cork-len_/int := 0
@@ -110,6 +118,8 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   // Set by the reader when the peer sent KeyUpdate(update_requested); the reply is
   // sent under $write-mutex_ before our next application data record.
   pending-key-update_/bool := false
+  // Whether we asked the peer for new keys, and it hasn't switched to them yet.
+  requested-key-update_/bool := false
 
   /**
   Creates a TLS 1.3 socket wrapping $raw-socket_ with a custom $handshake-runner_
@@ -194,14 +204,15 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       if closed_:
         throw "CONNECTION_CLOSED"
 
-      prev-no-delay := raw-socket_.no-delay
+      no-delay-after-handshake_ = raw-socket_.no-delay
       catch: raw-socket_.no-delay = true
       session/HandshakeSession? := null
       try:
         res := handshake-runner_.call raw-socket_ allow-empty-eof
         if res: session = res as HandshakeSession
       finally: | is-exception _ |
-        catch: raw-socket_.no-delay = prev-no-delay
+        catch: raw-socket_.no-delay = no-delay-after-handshake_
+        no-delay-after-handshake_ = null
         if is-exception:
           critical-do --no-respect-deadline:
             close-resources_
@@ -226,6 +237,12 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       new-session-ticket-handler_ = session.new-session-ticket-handler
       tls12-suite_ = session.tls12-suite
       handshake-completed_ = true
+      if closed_:
+        // Closed by another task. The handshake didn't notice, because it didn't
+        // need the TCP socket anymore. Wipe the keys that were just installed.
+        critical-do --no-respect-deadline:
+          close-resources_
+        throw "CONNECTION_CLOSED"
       return true
     return false
 
@@ -267,10 +284,14 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     finally: | is-exception exception |
       if is-exception:
         exc := exception.value
-        if exc is TlsAlertException and not (exc as TlsAlertException).from-peer:
-          send-fatal-alert_ (exc as TlsAlertException).description
-        critical-do --no-respect-deadline:
-          close-resources_
+        interrupted := exc == DEADLINE-EXCEEDED-ERROR or exc == CANCELED-ERROR
+        // Like for a TCP socket, giving up on waiting for data doesn't affect
+        // the connection. In the middle of a record there is no way to resume.
+        if not (interrupted and record-reader_ and record-reader_.is-resumable):
+          if exc is TlsAlertException and not (exc as TlsAlertException).from-peer:
+            send-fatal-alert_ (exc as TlsAlertException).description
+          critical-do --no-respect-deadline:
+            close-resources_
 
   handle-post-handshake-bytes_ data/ByteArray -> none:
     if data.size == 0:
@@ -351,6 +372,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     next-read := key-schedule_.derive-next-application-secret read-secret_
     read-secret_.fill 0
     read-secret_ = next-read
+    requested-key-update_ = false
     record-reader_.set-read-keys (TrafficKeys.from-secret suite_ read-secret_)
 
     if req == 1 and not write-closed_ and not closed_:
@@ -429,10 +451,15 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       from/int
       to/int
       --content-type/int=RECORD-TYPE-APPLICATION-DATA -> int:
-    if record-writer_.needs-key-update or (pending-key-update_ and content-type == RECORD-TYPE-APPLICATION-DATA):
-      // Our own KeyUpdate(update_not_requested) also answers a pending peer request.
+    // A connection that only receives data doesn't get here. It continues with the old
+    // keys, since the reader task must not block on a write.
+    request-update := record-reader_.needs-key-update and not requested-key-update_
+    if record-writer_.needs-key-update
+        or ((pending-key-update_ or request-update) and content-type == RECORD-TYPE-APPLICATION-DATA):
+      // Our own KeyUpdate also answers a pending peer request.
       pending-key-update_ = false
-      ku := build-key-update --request-update=false
+      if request-update: requested-key-update_ = true
+      ku := build-key-update --request-update=request-update
       record-writer_.write-encrypted ku --content-type=RECORD-TYPE-HANDSHAKE
       rotate-write-keys-locked_
     return record-writer_.write-encrypted data from to --content-type=content-type
@@ -544,9 +571,16 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     return raw-socket_.peer-address
 
   no-delay -> bool:
-    return not corked_ and raw-socket_.no-delay
+    if corked_: return false
+    if no-delay-after-handshake_ != null: return no-delay-after-handshake_
+    return raw-socket_.no-delay
 
   no-delay= value/bool -> none:
+    if no-delay-after-handshake_ != null:
+      // Nothing is corked yet, and the handshake itself wants its messages sent immediately.
+      no-delay-after-handshake_ = value
+      corked_ = not value
+      return
     if not value:
       corked_ = true
       raw-socket_.no-delay = false

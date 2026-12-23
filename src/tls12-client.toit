@@ -159,9 +159,9 @@ class Tls12Config:
   Whether to abort the handshake if the server does not support the extended
     master secret (RFC 7627).
 
-  This client never resumes sessions, renegotiates, or authenticates with a
-    certificate, so the attacks that the extended master secret prevents do not
-    apply. Some older servers do not support it.
+  This client never resumes sessions or renegotiates, so the attacks that the
+    extended master secret prevents do not apply, even when it authenticates
+    with a client certificate. Some older servers do not support it.
   */
   require-extended-master-secret/bool
 
@@ -264,6 +264,9 @@ class Tls12ClientHandshake_:
   // list of acceptable CAs can be long: some servers send hundreds of names.
   static MAX-CERTIFICATE-REQUEST-SIZE_ ::= 1 << 20
   static MAX-HELLO-REQUESTS_ ::= 16
+  // ClientCertificateType values (RFC 5246 Section 7.4.4, RFC 8422 Section 5.5).
+  static CERTIFICATE-TYPE-RSA-SIGN_ ::= 1
+  static CERTIFICATE-TYPE-ECDSA-SIGN_ ::= 64
 
   config_/ClientConfig
   tls12_/Tls12Config
@@ -324,14 +327,7 @@ class Tls12ClientHandshake_:
     cert-hdr := read-header_ hs-reader_
         --expected-type=HS-CERTIFICATE
         --max-len=config_.max-certificate-chain-size
-    certs-der := parse-certificate-body_ cert-hdr.end-offset
-    leaf-spki := verify-certificate-chain certs-der
-        --server-name=server-name_
-        --trust-roots=config_.trust-roots
-        --spki-pins=config_.spki-pins
-        --verify-time=config_.verify-time
-        --allow-unsynced-clock=config_.allow-unsynced-clock
-        --verify-hostname=config_.verify-hostname
+    leaf-spki := read-and-verify-certificates_ cert-hdr.end-offset
 
     // ServerKeyExchange.
     ske-hdr := read-header_ hs-reader_
@@ -362,11 +358,13 @@ class Tls12ClientHandshake_:
     // Optional CertificateRequest, then ServerHelloDone.
     next := read-header_ hs-reader_ --max-len=MAX-CERTIFICATE-REQUEST-SIZE_
     certificate-requested := false
+    client-scheme/int? := null
     if next.msg-type == HS-CERTIFICATE-REQUEST:
-      // We don't have a client certificate; the body doesn't matter.
-      hs-reader_.skip next.body-len
-      hs-reader_.sync-transcript
+      accepted := parse-certificate-request_ next.end-offset
       certificate-requested = true
+      client-certificate := config_.client-certificate
+      if client-certificate:
+        client-scheme = client-certificate.select-tls12-scheme accepted --hash-bits=(aead.hash-size * 8)
       next = read-header_ hs-reader_ --max-len=0
     if next.msg-type != HS-SERVER-HELLO-DONE:
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected ServerHelloDone, got $next.msg-type")
@@ -387,25 +385,32 @@ class Tls12ClientHandshake_:
         eph = own-eph
       pre-master = compute-ecdh-shared-secret group eph.private-key server-point
 
-      flight := io.Buffer
       if certificate-requested:
-        // RFC 5246 Section 7.4.6: an empty certificate_list.
-        empty-cert := encode-handshake-message HS-CERTIFICATE #[0, 0, 0]
-        transcript_.add-transcript empty-cert
-        flight.write empty-cert
+        // RFC 5246 Section 7.4.6: without a usable certificate, an empty
+        // certificate_list.
+        write-handshake-message_
+            encode-certificate-message_ (client-scheme ? config_.client-certificate.certificates : [])
       client-point := encode-ecdh-key-share group eph
       cke-body := ByteArray (1 + client-point.size)
       cke-body[0] = client-point.size
       cke-body.replace 1 client-point
-      cke := encode-handshake-message HS-CLIENT-KEY-EXCHANGE cke-body
-      transcript_.add-transcript cke
-      flight.write cke
+      write-handshake-message_ (encode-handshake-message HS-CLIENT-KEY-EXCHANGE cke-body)
 
       if sh.extended-master-secret:
         // RFC 7627 Section 4: the session hash covers everything up to ClientKeyExchange.
         master = tls12-prf aead pre-master "extended master secret" transcript_.transcript-hash MASTER-SECRET-SIZE_
       else:
         master = tls12-prf aead pre-master "master secret" (client-random_ + sh.random) MASTER-SECRET-SIZE_
+
+      if client-scheme:
+        // RFC 5246 Section 7.4.8: the signature covers all handshake messages
+        // so far, which is what the running transcript hash contains.
+        signature := config_.client-certificate.sign-tls12 client-scheme transcript_.transcript-hash
+        cv-body := ByteArray 4 + signature.size
+        BIG-ENDIAN.put-uint16 cv-body 0 client-scheme
+        BIG-ENDIAN.put-uint16 cv-body 2 signature.size
+        cv-body.replace 4 signature
+        write-handshake-message_ (encode-handshake-message HS-CERTIFICATE-VERIFY cv-body)
 
       key-size := aead.key-size
       iv-size := suite_.fixed-iv-size
@@ -422,7 +427,6 @@ class Tls12ClientHandshake_:
       transcript_.add-transcript client-finished
       expected-server-verify := tls12-prf aead master "server finished" transcript_.transcript-hash VERIFY-DATA-SIZE_
 
-      record-writer_.write-plaintext-handshake flight.bytes
       record-writer_.write-change-cipher-spec
       record-writer_.set-tls12-write-keys client-keys --explicit-nonce-size=suite_.explicit-nonce-size
       record-writer_.write-encrypted client-finished --content-type=RECORD-TYPE-HANDSHAKE
@@ -457,6 +461,35 @@ class Tls12ClientHandshake_:
         --server-name=(server-name_.is-empty ? null : server-name_)
         --session-resumed=false
         --is-client=true
+
+  /**
+  Adds the plaintext handshake $message to the transcript and sends it.
+
+  The messages are sent one by one, as collecting the flight would need a
+    second copy of the client's certificates.
+  */
+  write-handshake-message_ message/ByteArray -> none:
+    transcript_.add-transcript message
+    record-writer_.write-plaintext-handshake message
+
+  /**
+  Reads and verifies the server's certificates, and returns a copy of the leaf's
+    `SubjectPublicKeyInfo`.
+
+  This is a separate method so that the certificates (several KB) are garbage
+    when it returns. As a local variable of $run they would stay alive until
+    the end of the handshake.
+  */
+  read-and-verify-certificates_ end-offset/int -> ByteArray:
+    certs-der := parse-certificate-body_ end-offset
+    leaf-spki := verify-certificate-chain certs-der
+        --server-name=server-name_
+        --trust-roots=config_.trust-roots
+        --spki-pins=config_.spki-pins
+        --verify-time=config_.verify-time
+        --allow-unsynced-clock=config_.allow-unsynced-clock
+        --verify-hostname=config_.verify-hostname
+    return leaf-spki.copy
 
   /**
   Reads the next handshake header from $reader, skipping `HelloRequest`
@@ -508,6 +541,57 @@ class Tls12ClientHandshake_:
       mfl-bytes := max-fragment-length-bytes sh.max-fragment-length
       record-writer_.apply-tls12-plaintext-limit mfl-bytes
       record-reader_.set-local-max-fragment-length mfl-bytes
+
+  /**
+  Parses a TLS 1.2 `CertificateRequest` body (RFC 5246 Section 7.4.4) and
+    returns the signature schemes the server accepts for the certificate types
+    it accepts.
+
+  The list of acceptable CAs is skipped: the client has only one certificate.
+  */
+  parse-certificate-request_ end-offset/int -> List:
+    reader := hs-reader_
+    accepted := []
+    err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
+      if reader.processed + 1 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
+      types-len := reader.read-byte
+      if types-len == 0 or reader.processed + types-len + 2 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest certificate_types")
+      types := reader.read-bytes types-len
+      schemes-len := reader.big-endian.read-uint16
+      if schemes-len < 2 or (schemes-len & 1) != 0 or reader.processed + schemes-len + 2 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest supported_signature_algorithms")
+      rsa-ok := (types.index-of CERTIFICATE-TYPE-RSA-SIGN_) >= 0
+      ecdsa-ok := (types.index-of CERTIFICATE-TYPE-ECDSA-SIGN_) >= 0
+      (schemes-len / 2).repeat:
+        scheme := reader.big-endian.read-uint16
+        is-ecdsa := (scheme & 0xff) == 0x03
+        if (is-ecdsa and ecdsa-ok) or (not is-ecdsa and rsa-ok): accepted.add scheme
+      cas-len := reader.big-endian.read-uint16
+      if reader.processed + cas-len != end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest certificate_authorities")
+      reader.skip cas-len
+    if err:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
+    reader.sync-transcript
+    return accepted
+
+  /** Encodes a TLS 1.2 `Certificate` message (RFC 5246 Section 7.4.2). */
+  static encode-certificate-message_ certificates/List -> ByteArray:
+    list-len := 0
+    certificates.do: list-len += 3 + (it as ByteArray).size
+    // Built in place: $encode-handshake-message would copy the certificates.
+    message := ByteArray 4 + 3 + list-len
+    message[0] = HS-CERTIFICATE
+    BIG-ENDIAN.put-uint24 message 1 (3 + list-len)
+    BIG-ENDIAN.put-uint24 message 4 list-len
+    pos := 7
+    certificates.do: | der/ByteArray |
+      BIG-ENDIAN.put-uint24 message pos der.size
+      message.replace (pos + 3) der
+      pos += 3 + der.size
+    return message
 
   /** Parses a TLS 1.2 `Certificate` body (RFC 5246 Section 7.4.2). */
   parse-certificate-body_ end-offset/int -> List:

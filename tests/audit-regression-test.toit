@@ -35,6 +35,7 @@ main:
   test-t9-tickets-and-config-validation
   test-r1-blocked-write-close-and-fatal-alert
   test-r1-deferred-key-update
+  test-receive-key-limit
   test-m1-max-fragment-length
   test-cork-out-flush
   test-client-negative-handshakes
@@ -301,7 +302,9 @@ test-t1-max-pending-handshakes -> none:
       --handshake-timeout=(Duration --s=5)
   expect-equals 0 srv-cfg.pending-handshakes
 
-  // Start 2 stalled handshakes (clients never send ClientHello).
+  // Start 2 handshakes that stall after the server has answered: the clients
+  // can't send anything after their ClientHello.
+  cli-cfg := ClientConfig --trust-roots=[anchor] --preferred-groups=[GROUP-SECP384R1]
   p1 := TestSocket.pair
   p2 := TestSocket.pair
   s1 := wrap-server-socket_ (p1[1] as TestSocket) srv-cfg
@@ -310,10 +313,15 @@ test-t1-max-pending-handshakes -> none:
   d2 := monitor.Latch
   task:: d1.set (catch: s1.handshake)
   task:: d2.set (catch: s2.handshake)
+  stalled := [p1[0], p2[0]].map: | raw/TestSocket |
+    // The record header and the ClientHello are the first two writes.
+    latch := raw.stall-next-write --n=3
+    task:: catch: (Socket.client raw --config=cli-cfg --server-name="test.local").handshake
+    latch
 
-  // Wait until both handshakes are active.
-  deadline := Time.monotonic-us + 1_000_000
-  while srv-cfg.pending-handshakes < 2 and Time.monotonic-us < deadline:
+  // Wait until the server has sent its flights.
+  deadline := Time.monotonic-us + 5_000_000
+  while ((p1[0] as TestSocket).write-calls_ < 3 or (p2[0] as TestSocket).write-calls_ < 3) and Time.monotonic-us < deadline:
     sleep --ms=5
   expect-equals 2 srv-cfg.pending-handshakes
 
@@ -339,6 +347,7 @@ test-t1-max-pending-handshakes -> none:
   expect (p4[1] as TestSocket).closed_
 
   // Close the 2 stalled clients and confirm pending count drops to 0.
+  stalled.do: (it as monitor.Latch).set null
   (p1[0] as TestSocket).close
   (p2[0] as TestSocket).close
   d1.get
@@ -346,7 +355,7 @@ test-t1-max-pending-handshakes -> none:
   expect-equals 0 srv-cfg.pending-handshakes
 
   // A subsequent real handshake now succeeds.
-  cli-cfg := ClientConfig --trust-roots=[anchor]
+  cli-cfg = ClientConfig --trust-roots=[anchor]
   conns := connected-tls-pair --server-config=srv-cfg --client-config=cli-cfg
   (conns[0] as Socket).close
   (conns[1] as Socket).close
@@ -773,7 +782,9 @@ test-t9-tickets-and-config-validation -> none:
       cr-ok
   )
   cr-ok-hdr := parse-handshake-header cr-ok-reader --expected-type=HS-CERTIFICATE-REQUEST
-  expect-equals #[0xaa, 0xbb] (parse-certificate-request-body cr-ok-reader cr-ok-hdr.end-offset)
+  cr-parsed := parse-certificate-request-body cr-ok-reader cr-ok-hdr.end-offset
+  expect-equals #[0xaa, 0xbb] cr-parsed.context
+  expect-equals [SIGNATURE-ECDSA-SECP256R1-SHA256] cr-parsed.signature-algorithms
 
   // 3) spki-pins validation (non-32-byte or non-ByteArray throws INVALID_ARGUMENT).
   expect-throws-prefix "INVALID_ARGUMENT":
@@ -887,6 +898,59 @@ test-r1-blocked-write-close-and-fatal-alert -> none:
   writer-done2.get
   c-tls2.close
   s-tls2.close
+
+// ---------------------------------------------------------------------------
+// The per-key record limit is a limit for the sender. The receiver asks for new
+// keys, but doesn't give up on the connection.
+
+test-receive-key-limit -> none:
+  suite := TLS-AES-128-GCM-SHA256
+  new-keys := : TrafficKeys --key=(ByteArray 16: it) --iv=(ByteArray 12: it)
+  records := TestSocket.pair
+  peer-keys := new-keys.call as TrafficKeys
+  reader := RecordReader (records[1] as TestSocket).in suite
+  read-keys := new-keys.call as TrafficKeys
+  reader.set-read-keys read-keys
+  [0, AEAD-HARD-SEQUENCE-LIMIT - 1, AEAD-HARD-SEQUENCE-LIMIT, 1 << 33].do: | seq/int |
+    read-keys.seq_ = seq
+    plain := "hello".to-byte-array + #[RECORD-TYPE-APPLICATION-DATA]
+    header := #[RECORD-TYPE-APPLICATION-DATA, 3, 3, 0, plain.size + 16]
+    encryptor := suite.new-encryptor peer-keys.key (peer-keys.tls12-nonce seq --explicit-nonce=null)
+    (records[0] as TestSocket).out.write header
+    (records[0] as TestSocket).out.write (encryptor.encrypt plain --authenticated-data=header)
+    expect-equals "hello" reader.read-encrypted.read-all.to-string
+    expect-equals (seq >= AEAD-KEY-UPDATE-THRESHOLD) reader.needs-key-update
+
+  bundle := make-server-cert-and-anchor
+  conns := connected-tls-pair
+      --server-config=(ServerConfig --certificate=bundle[0])
+      --client-config=(ClientConfig --trust-roots=[bundle[1]])
+  client := conns[0] as Socket
+  server := conns[1] as Socket
+  transfer := : | from/Socket to/Socket |
+    from.out.write "data"
+    expect-equals "data" to.in.read.to-string
+  transfer.call client server
+  expect-not server.pending-key-update_
+
+  // The client asks for new keys together with its next write, and only once.
+  transfer.call server client  // Also handles the session ticket.
+  client.record-reader_.read-keys_.seq_ = AEAD-KEY-UPDATE-THRESHOLD
+  server.record-writer_.write-keys_.seq_ = AEAD-KEY-UPDATE-THRESHOLD
+  transfer.call client server
+  expect server.pending-key-update_
+  expect client.requested-key-update_
+  old-secret := client.write-secret_
+  transfer.call client server
+  expect-identical old-secret client.write-secret_
+
+  transfer.call server client
+  expect-not client.requested-key-update_
+  expect-equals 1 client.record-reader_.read-keys_.seq_
+  transfer.call client server
+  transfer.call server client
+  client.close
+  server.close
 
 // ---------------------------------------------------------------------------
 // R1: KeyUpdate(update_requested=1) does not block reader while write mutex is held,
