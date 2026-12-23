@@ -31,6 +31,8 @@ import .cipher-suite show
     TLS-AES-128-GCM-SHA256
     TLS-AES-256-GCM-SHA384
     TLS-CHACHA20-POLY1305-SHA256
+import .client-certificate show
+    ClientCertificate
 import .client show
     ClientConfig
     ClientSessionTicket
@@ -46,6 +48,17 @@ import .server show
     ServerSocket
 import .socket show
     Socket
+import .tls12-client show
+    DEFAULT-TLS12-CLIENT-CIPHER-SUITES
+    DEFAULT-TLS12-SIGNATURE-ALGORITHMS
+    TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256
+    TLS-ECDHE-ECDSA-WITH-AES-256-GCM-SHA384
+    TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256
+    TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256
+    TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384
+    TLS-ECDHE-RSA-WITH-CHACHA20-POLY1305-SHA256
+    Tls12CipherSuite
+    Tls12Config
 import .trust-roots show
     WEB-PKI-TRUST-ANCHORS
 import .x509 show

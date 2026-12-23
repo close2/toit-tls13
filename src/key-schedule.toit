@@ -124,8 +124,27 @@ class TranscriptCollector_:
   */
   take-hasher hash-size/int -> crypto.Checksum:
     hasher := hashers_[hash-size]
-    hashers_ = {:}
+    hashers_.remove hash-size
+    close
     return hasher
+
+  /** Releases all hashers that were not taken. */
+  close -> none:
+    hashers := hashers_
+    hashers_ = {:}
+    hashers.do: | _ hasher | release-hasher_ hasher
+
+/**
+Frees the native state of a $hasher whose result isn't needed.
+
+A checksum has no `close`: its state is freed by `get`, or by a finalizer. The
+  finalizer only runs after a garbage collection, and the native state doesn't
+  count towards triggering one.
+*/
+release-hasher_ hasher/crypto.Checksum -> none:
+  // Called during cleanup, so an error (out of memory) must not hide the
+  // original one. The finalizer is still there in that case.
+  catch: hasher.get
 
 /**
 Role-agnostic TLS 1.3 transcript hash and key schedule (RFC 8446 Section 7.1).
@@ -159,7 +178,9 @@ class KeySchedule:
     $derive-resumption-psk) do not need the transcript.
   */
   drop-transcript -> none:
+    hasher := hasher_
     hasher_ = null
+    if hasher: release-hasher_ hasher
 
   transcript_ -> crypto.Checksum:
     h := hasher_
@@ -278,6 +299,9 @@ class KeySchedule:
   Derives AEAD `key` and `iv` from a traffic secret (RFC 8446 Section 7.3).
   */
   derive-traffic-keys traffic-secret/ByteArray -> DerivedTrafficKeys:
-    key := hkdf-expand-label suite traffic-secret "key" #[] suite.key-size
-    iv := hkdf-expand-label suite traffic-secret "iv" #[] suite.iv-size
-    return DerivedTrafficKeys --key=key --iv=iv
+    return derive-traffic-keys_ suite traffic-secret
+
+derive-traffic-keys_ suite/CipherSuite traffic-secret/ByteArray -> DerivedTrafficKeys:
+  key := hkdf-expand-label suite traffic-secret "key" #[] suite.key-size
+  iv := hkdf-expand-label suite traffic-secret "iv" #[] suite.iv-size
+  return DerivedTrafficKeys --key=key --iv=iv

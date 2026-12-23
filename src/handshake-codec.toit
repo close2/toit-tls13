@@ -169,7 +169,7 @@ byte-exact deferred transcript hashing synced at $sync-transcript.
 */
 class HandshakeReader extends io.Reader:
   chunk-supplier_/Lambda
-  transcript-sink_/Lambda?
+  transcript-sink_/Lambda? := null
   limit_/int? := null
   delivered_/int := 0
   chunk_/ByteArray? := null
@@ -178,9 +178,47 @@ class HandshakeReader extends io.Reader:
   pending-hash_/Deque := Deque
   pending-pos_/int := 0
   hashed-total_/int := 0
+  defer-sync_/bool := false
 
   constructor .chunk-supplier_ --transcript-sink/Lambda?=null:
     transcript-sink_ = transcript-sink
+
+  /**
+  Replaces the transcript sink.
+
+  Bytes that were already synced went to the previous sink; all bytes synced
+    from now on go to $sink.
+  */
+  set-transcript-sink sink/Lambda? -> none:
+    transcript-sink_ = sink
+
+  /**
+  Calls $block without feeding bytes to the transcript sink, even when more
+    data is pulled from the record stream.
+
+  Afterwards the caller decides with $sync-transcript or
+    $discard-unsynced-transcript what happens to the bytes consumed so far.
+  */
+  defer-transcript [block] -> any:
+    defer-sync_ = true
+    try:
+      return block.call
+    finally:
+      defer-sync_ = false
+
+  /**
+  Consumes all bytes read so far without feeding them to the transcript sink.
+
+  Used for messages that are not part of the transcript, like a TLS 1.2
+    `HelloRequest` (RFC 5246 Section 7.4.1.1).
+  */
+  discard-unsynced-transcript -> none:
+    sink := transcript-sink_
+    transcript-sink_ = null
+    try:
+      sync-transcript
+    finally:
+      transcript-sink_ = sink
 
   /** Limits total bytes delivered from the underlying stream to $limit. */
   set-limit limit/int? -> none:
@@ -204,7 +242,7 @@ class HandshakeReader extends io.Reader:
         pending-pos_ = 0
 
   read_ -> ByteArray?:
-    sync-transcript
+    if not defer-sync_: sync-transcript
     if limit_ != null and delivered_ >= limit_:
       return null
     while chunk_ == null or pos_ >= chunk_.size:
@@ -646,17 +684,19 @@ $record-writer's coalesced handshake flight buffer.
 write-certificate-message
     --certificates/List
     --key-schedule/KeySchedule
-    --record-writer/RecordWriter -> none:
+    --record-writer/RecordWriter
+    --context/ByteArray=#[] -> none:
   cert-list-len := 0
   certificates.do: | der |
     cert-list-len += 3 + (der as ByteArray).size + 2
 
-  body-len := 1 + 3 + cert-list-len
-  header := ByteArray 8
+  body-len := 1 + context.size + 3 + cert-list-len
+  header := ByteArray 8 + context.size
   header[0] = HS-CERTIFICATE
   BIG-ENDIAN.put-uint24 header 1 body-len
-  header[4] = 0x00  // certificate_request_context (empty)
-  BIG-ENDIAN.put-uint24 header 5 cert-list-len
+  header[4] = context.size  // certificate_request_context
+  header.replace 5 context
+  BIG-ENDIAN.put-uint24 header (5 + context.size) cert-list-len
   key-schedule.add-transcript header
   record-writer.write-handshake-flight header
 
@@ -715,7 +755,10 @@ build-client-hello
     --cookie/ByteArray?=null
     --psk-identity/ByteArray?=null
     --obfuscated-ticket-age/int=0
-    --psk-binder-len/int=0 -> BuiltClientHello:
+    --psk-binder-len/int=0
+    --tls12-cipher-suite-ids/List?=null -> BuiltClientHello:
+  // A non-null $tls12-cipher-suite-ids also offers TLS 1.2 with these suites.
+  offer-tls12 := tls12-cipher-suite-ids != null
   exts := io.Buffer
 
   // server_name (omitted if empty).
@@ -728,8 +771,19 @@ build-client-hello
     sni.replace 5 name-bytes
     exts.write (encode-extension_ EXT-SERVER-NAME sni)
 
-  // supported_versions (TLS 1.3 only: 0x0304).
-  exts.write (encode-extension_ EXT-SUPPORTED-VERSIONS #[2, 0x03, 0x04])
+  // supported_versions (0x0304, and 0x0303 if TLS 1.2 is offered).
+  if offer-tls12:
+    exts.write (encode-extension_ EXT-SUPPORTED-VERSIONS #[4, 0x03, 0x04, 0x03, 0x03])
+  else:
+    exts.write (encode-extension_ EXT-SUPPORTED-VERSIONS #[2, 0x03, 0x04])
+
+  if offer-tls12:
+    // ec_point_formats: uncompressed only (RFC 8422 Section 5.1.2).
+    exts.write (encode-extension_ EXT-EC-POINT-FORMATS #[1, 0])
+    // extended_master_secret (RFC 7627).
+    exts.write (encode-extension_ EXT-EXTENDED-MASTER-SECRET #[])
+    // renegotiation_info with an empty renegotiated_connection (RFC 5746).
+    exts.write (encode-extension_ EXT-RENEGOTIATION-INFO #[0])
 
   // supported_groups.
   groups-buf := ByteArray (2 + supported-groups.size * 2)
@@ -806,9 +860,13 @@ build-client-hello
   body.write random
   body.write-byte legacy-session-id.size
   body.write legacy-session-id
-  body.big-endian.write-uint16 (cipher-suites.size * 2)
+  tls12-count := offer-tls12 ? tls12-cipher-suite-ids.size : 0
+  body.big-endian.write-uint16 ((cipher-suites.size + tls12-count) * 2)
   cipher-suites.do:
     body.big-endian.write-uint16 (it as CipherSuite).id
+  if offer-tls12:
+    tls12-cipher-suite-ids.do:
+      body.big-endian.write-uint16 (it as int)
   body.write #[1, 0]  // legacy_compression_methods = [0]
   body.big-endian.write-uint16 exts-bytes.size
   body.write exts-bytes
@@ -877,11 +935,33 @@ class ParsedServerHello:
   cookie/ByteArray? := null
   selected-psk-identity/int? := null
 
-/** Parses a `ServerHello` or `HelloRetryRequest` from $reader. */
-parse-server-hello reader/HandshakeReader -> ParsedServerHello:
+  // TLS 1.2 only (in TLS 1.3 these are part of `EncryptedExtensions`).
+  extended-master-secret/bool := false
+  secure-renegotiation/bool := false
+  alpn-protocol/string? := null
+  max-fragment-length/int? := null
+  record-size-limit/int? := null
+
+  /** Whether the server selected TLS 1.2. */
+  is-tls12 -> bool: return selected-version == TLS-VERSION-12
+
+/**
+Parses a `ServerHello` or `HelloRetryRequest` from $reader.
+
+If $allow-tls12 is true, a TLS 1.2 `ServerHello` is accepted as well. Its
+  extensions are validated against $offered-alpn, $offered-sni,
+  $offered-record-size-limit, and $offered-max-fragment-length.
+*/
+parse-server-hello reader/HandshakeReader
+    --allow-tls12/bool=false
+    --offered-alpn/List=[]
+    --offered-sni/bool=false
+    --offered-record-size-limit/bool=false
+    --offered-max-fragment-length/int?=null -> ParsedServerHello:
   hdr := parse-handshake-header reader --expected-type=HS-SERVER-HELLO --max-len=MAX-SERVER-HELLO-SIZE
   end-offset := hdr.end-offset
   sh := ParsedServerHello
+  tls12-only := []
 
   err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
     legacy-version := reader.big-endian.read-uint16
@@ -905,11 +985,16 @@ parse-server-hello reader/HandshakeReader -> ParsedServerHello:
     if comp-method != 0:
       throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid ServerHello compression method")
 
-    if reader.processed + 2 > end-offset:
+    // TLS 1.2 ServerHellos may omit the extensions block entirely.
+    has-extensions := reader.processed < end-offset
+    if not has-extensions and not allow-tls12:
       throw (TlsAlertException.fatal ALERT-MISSING-EXTENSION "Missing ServerHello extensions")
-    exts-len := reader.big-endian.read-uint16
-    if reader.processed + exts-len != end-offset:
-      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ServerHello extensions length")
+    if has-extensions:
+      if reader.processed + 2 > end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated ServerHello extensions length")
+      exts-len := reader.big-endian.read-uint16
+      if reader.processed + exts-len != end-offset:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ServerHello extensions length")
 
     seen := {}
     while reader.processed < end-offset:
@@ -951,15 +1036,86 @@ parse-server-hello reader/HandshakeReader -> ParsedServerHello:
         if sh.is-hrr or ext-len != 2:
           throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid ServerHello pre_shared_key")
         sh.selected-psk-identity = reader.big-endian.read-uint16
+      else if allow-tls12 and not sh.is-hrr:
+        // Extensions that are only valid in a TLS 1.2 ServerHello.
+        tls12-only.add ext-type
+        parse-tls12-server-hello-extension_ reader sh ext-type ext-len
+            --offered-alpn=offered-alpn
+            --offered-sni=offered-sni
+            --offered-record-size-limit=offered-record-size-limit
+            --offered-max-fragment-length=offered-max-fragment-length
       else:
         throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unsupported ServerHello extension $ext-type")
 
   if err:
     throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated ServerHello")
-  if sh.selected-version != TLS-VERSION-13:
+  if sh.selected-version == null and allow-tls12 and not sh.is-hrr:
+    // No supported_versions: the server negotiated TLS 1.2 (RFC 8446 Section 4.1.3).
+    if sh.key-share != null or sh.selected-psk-identity != null:
+      throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "TLS 1.3 extension in TLS 1.2 ServerHello")
+    sh.selected-version = TLS-VERSION-12
+  else if sh.selected-version != TLS-VERSION-13:
+    // Includes supported_versions selecting 0x0303 (RFC 8446 Section 4.2.1).
     throw (TlsAlertException.fatal ALERT-PROTOCOL-VERSION "Server did not select TLS 1.3")
+  else if not tls12-only.is-empty:
+    throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unsupported ServerHello extension $tls12-only.first")
   reader.sync-transcript
   return sh
+
+parse-tls12-server-hello-extension_ reader/HandshakeReader sh/ParsedServerHello ext-type/int ext-len/int
+    --offered-alpn/List
+    --offered-sni/bool
+    --offered-record-size-limit/bool
+    --offered-max-fragment-length/int? -> none:
+  if ext-type == EXT-EXTENDED-MASTER-SECRET:
+    if ext-len != 0:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid extended_master_secret")
+    sh.extended-master-secret = true
+  else if ext-type == EXT-RENEGOTIATION-INFO:
+    // RFC 5746 Section 3.4: must be an empty renegotiated_connection.
+    if ext-len != 1 or reader.read-byte != 0:
+      throw (TlsAlertException.fatal ALERT-HANDSHAKE-FAILURE "Invalid renegotiation_info")
+    sh.secure-renegotiation = true
+  else if ext-type == EXT-EC-POINT-FORMATS:
+    if ext-len < 2:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ec_point_formats")
+    list-len := reader.read-byte
+    if 1 + list-len != ext-len:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ec_point_formats length")
+    formats := reader.read-bytes list-len
+    // RFC 8422 Section 5.2: uncompressed must be supported.
+    if (formats.index-of 0) < 0:
+      throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server does not support uncompressed points")
+  else if ext-type == EXT-SERVER-NAME:
+    if not offered-sni or ext-len != 0:
+      throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unexpected ServerHello server_name")
+  else if ext-type == EXT-ALPN:
+    if offered-alpn.is-empty or ext-len < 4:
+      throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unexpected ServerHello ALPN")
+    list-len := reader.big-endian.read-uint16
+    proto-len := reader.read-byte
+    if 2 + list-len != ext-len or 1 + proto-len != list-len or proto-len == 0:
+      throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ServerHello ALPN")
+    proto := (reader.read-bytes proto-len).to-string-non-throwing
+    if not offered-alpn.contains proto:
+      throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server selected unoffered ALPN protocol")
+    sh.alpn-protocol = proto
+  else if ext-type == EXT-RECORD-SIZE-LIMIT:
+    if not offered-record-size-limit or ext-len != 2:
+      throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unexpected record_size_limit")
+    rsl := reader.big-endian.read-uint16
+    if rsl < 64:
+      throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server record_size_limit < 64")
+    sh.record-size-limit = rsl
+  else if ext-type == EXT-MAX-FRAGMENT-LENGTH:
+    if not offered-max-fragment-length or ext-len != 1:
+      throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unexpected max_fragment_length")
+    mfl := reader.read-byte
+    if mfl != offered-max-fragment-length:
+      throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server echoed different max_fragment_length")
+    sh.max-fragment-length = mfl
+  else:
+    throw (TlsAlertException.fatal ALERT-UNSUPPORTED-EXTENSION "Unsupported ServerHello extension $ext-type")
 
 /** Parsed `EncryptedExtensions` fields. */
 class ParsedEncryptedExtensions:
@@ -1041,14 +1197,24 @@ parse-encrypted-extensions
   reader.sync-transcript
   return out
 
+/** A parsed `CertificateRequest`. */
+class ParsedCertificateRequest:
+  /** The `certificate_request_context` (TLS 1.3), to echo in the `Certificate`. */
+  context/ByteArray
+  /** The signature schemes the server accepts in `CertificateVerify`. */
+  signature-algorithms/List
+
+  constructor .context .signature-algorithms:
+
 /**
-Parses a `CertificateRequest` body after its 4-byte header has already been read,
-  returning the `certificate_request_context` bytes.
+Parses a TLS 1.3 `CertificateRequest` body after its 4-byte header has already
+  been read.
 
 The `signature_algorithms` extension is mandatory (RFC 8446 Section 4.3.2).
 */
-parse-certificate-request-body reader/HandshakeReader end-offset/int -> ByteArray:
+parse-certificate-request-body reader/HandshakeReader end-offset/int -> ParsedCertificateRequest:
   ctx := #[]
+  schemes := []
   err := catch --unwind=(: it != io.Reader.UNEXPECTED-END-OF-READER):
     if reader.processed + 1 > end-offset:
       throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
@@ -1076,7 +1242,7 @@ parse-certificate-request-body reader/HandshakeReader end-offset/int -> ByteArra
         list-len := reader.big-endian.read-uint16
         if list-len < 2 or (list-len & 1) != 0 or 2 + list-len != ext-len:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid CertificateRequest signature_algorithms list")
-        reader.skip list-len
+        (list-len / 2).repeat: schemes.add reader.big-endian.read-uint16
       else:
         reader.skip ext-len
     if not seen.contains EXT-SIGNATURE-ALGORITHMS:
@@ -1084,7 +1250,7 @@ parse-certificate-request-body reader/HandshakeReader end-offset/int -> ByteArra
   if err:
     throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated CertificateRequest")
   reader.sync-transcript
-  return ctx
+  return ParsedCertificateRequest ctx schemes
 
 /** Parses server `Certificate` message body after its header, returning DER certificate chain. */
 parse-certificate-message-body reader/HandshakeReader end-offset/int -> List:

@@ -9,12 +9,14 @@ import net.tcp
 
 import .alert
 import .cipher-suite
+import .client-certificate show ClientCertificate
 import .constant-time show constant-time-equals
 import .constants
 import .handshake-codec
 import .key-schedule
 import .record
 import .socket
+import .tls12-client show Tls12Config
 import .trust-roots show WEB-PKI-TRUST-ANCHORS
 import .x509 show TrustAnchor parse-ip-literal validate-spki-pins verify-certificate-chain
 
@@ -140,6 +142,18 @@ class ClientConfig:
     honour it, which caps inbound records and therefore per-connection RAM.
   */
   offer-max-fragment-length/bool
+  /**
+  Configuration of the TLS 1.2 fallback, or `null` if only TLS 1.3 is accepted.
+
+  TLS 1.3 is always preferred; a server that supports TLS 1.3 can't be
+    downgraded (RFC 8446 Section 4.1.3).
+  */
+  tls12/Tls12Config?
+  /**
+  Certificate and key to authenticate the client with if the server asks for
+    one (mutual TLS), or `null` to send no certificate.
+  */
+  client-certificate/ClientCertificate?
 
   constructor
       --.cipher-suites=DEFAULT-CLIENT-CIPHER-SUITES
@@ -157,7 +171,10 @@ class ClientConfig:
       --.allow-unsynced-clock=false
       --.verify-hostname=true
       --.require-close-notify=false
-      --.offer-max-fragment-length=true:
+      --.offer-max-fragment-length=true
+      --tls12/bool=true
+      --tls12-config/Tls12Config?=null
+      --.client-certificate=null:
     if cipher-suites.is-empty:
       throw "INVALID_ARGUMENT: cipher-suites must not be empty"
     cipher-suites.do:
@@ -186,6 +203,12 @@ class ClientConfig:
       this.trust-roots = spki-pins.is-empty ? WEB-PKI-TRUST-ANCHORS : []
     else:
       this.trust-roots = trust-roots
+    // With `--no-tls12` the compiler can drop the TLS 1.2 code.
+    if not tls12:
+      if tls12-config: throw "INVALID_ARGUMENT: tls12-config given with --no-tls12"
+      this.tls12 = null
+    else:
+      this.tls12 = tls12-config or Tls12Config
 
   /**
   RFC 6066 `max_fragment_length` code offered in the `ClientHello`, or `null`.
@@ -218,6 +241,7 @@ class ClientHandshake_:
     res-master/ByteArray? := null
     eph/EcKeyPair? := null
     mfl-code := config.max-fragment-length-code
+    collector/TranscriptCollector_? := null
 
     try:
       return with-timeout config.handshake-timeout:
@@ -229,7 +253,17 @@ class ClientHandshake_:
         sni-host := sni-host-name_ server-name
 
         offered-ticket/ClientSessionTicket? := select-ticket_ config server-name
-        collector := TranscriptCollector_ config.cipher-suites
+        tls12 := config.tls12
+        transcript-suites := tls12 ? config.cipher-suites + tls12.aead-suites : config.cipher-suites
+        collector = TranscriptCollector_ transcript-suites
+        offered-signature-algorithms := config.signature-algorithms
+        tls12-suite-ids/List? := null
+        if tls12:
+          tls12-suite-ids = tls12.cipher-suite-ids
+          offered-signature-algorithms = config.signature-algorithms.copy
+          tls12.signature-algorithms.do:
+            if not offered-signature-algorithms.contains it: offered-signature-algorithms.add it
+        initial-group := offered-group
 
         ch1 := build-client-hello
             --random=client-random
@@ -240,16 +274,18 @@ class ClientHandshake_:
             --supported-groups=config.preferred-groups
             --offered-group=offered-group
             --key-share=(encode-ecdh-key-share offered-group eph)
-            --signature-algorithms=config.signature-algorithms
+            --signature-algorithms=offered-signature-algorithms
             --signature-algorithms-cert=SUPPORTED-CERTIFICATE-SIGNATURE-SCHEMES
             --record-size-limit=config.record-size-limit
             --max-fragment-length=mfl-code
             --psk-identity=(offered-ticket ? offered-ticket.ticket : null)
             --obfuscated-ticket-age=(offered-ticket ? offered-ticket.obfuscated-ticket-age : 0)
             --psk-binder-len=(offered-ticket ? offered-ticket.suite.hash-size : 0)
+            --tls12-cipher-suite-ids=tls12-suite-ids
 
         if offered-ticket:
           ks-psk := KeySchedule offered-ticket.suite
+          ks-psk.drop-transcript  // Only used to derive keys.
           early-secret = ks-psk.derive-early-secret --psk=offered-ticket.psk
           binder-key := ks-psk.derive-binder-key early-secret --external=false
           trunc-end := ch1.psk-truncation-end as int
@@ -265,6 +301,10 @@ class ClientHandshake_:
 
         record-writer.write-plaintext-handshake ch1.bytes
         record-reader.allow-ccs = true
+        // A TLS 1.2 server may send warning alerts (like unrecognized_name)
+        // before its ServerHello. TLS 1.3 treats all alerts as fatal again
+        // once it is selected (RFC 8446 Section 6.2).
+        record-reader.ignore-warning-alerts = tls12 != null
         sent-ccs := false
 
         sh1-transcript := io.Buffer
@@ -276,6 +316,38 @@ class ClientHandshake_:
               sh1-transcript.write b from to
             )
         sh := parse-server-hello hs-reader1
+            --allow-tls12=(tls12 != null)
+            --offered-alpn=config.alpn-protocols
+            --offered-sni=(sni-host != null)
+            --offered-record-size-limit=(config.record-size-limit != null)
+            --offered-max-fragment-length=mfl-code
+
+        if sh.is-tls12:
+          // The downgrade sentinel was already checked by $parse-server-hello.
+          tls12-suite := tls12.find-suite sh.cipher-suite-id
+          if not tls12-suite:
+            throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server selected unoffered cipher suite")
+          if early-secret:
+            early-secret.fill 0
+            early-secret = null
+          key-schedule = KeySchedule.from-hasher tls12-suite.aead (collector.take-hasher tls12-suite.aead.hash-size)
+          key-schedule.add-transcript sh1-transcript.bytes
+          record-reader.set-suite tls12-suite.aead
+          record-writer.set-suite tls12-suite.aead
+          return tls12.continue-client-handshake_
+              --config=config
+              --server-name=server-name
+              --server-hello=sh
+              --offered-session-id=legacy-session-id
+              --client-random=client-random
+              --hs-reader=hs-reader1
+              --record-reader=record-reader
+              --record-writer=record-writer
+              --transcript=key-schedule
+              --key-share-group=initial-group
+              --key-share=eph
+
+        record-reader.ignore-warning-alerts = false
         if hs-reader1.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing data after ServerHello")
 
@@ -331,7 +403,7 @@ class ClientHandshake_:
               --supported-groups=config.preferred-groups
               --offered-group=offered-group
               --key-share=(encode-ecdh-key-share offered-group eph)
-              --signature-algorithms=config.signature-algorithms
+              --signature-algorithms=offered-signature-algorithms
               --signature-algorithms-cert=SUPPORTED-CERTIFICATE-SIGNATURE-SCHEMES
               --record-size-limit=config.record-size-limit
               --max-fragment-length=mfl-code
@@ -339,6 +411,7 @@ class ClientHandshake_:
               --psk-identity=(reoffer-ticket ? reoffer-ticket.ticket : null)
               --obfuscated-ticket-age=(reoffer-ticket ? reoffer-ticket.obfuscated-ticket-age : 0)
               --psk-binder-len=(reoffer-ticket ? suite.hash-size : 0)
+              --tls12-cipher-suite-ids=tls12-suite-ids
 
           if reoffer-ticket:
             binder-key := key-schedule.derive-binder-key early-secret --external=false
@@ -415,7 +488,7 @@ class ClientHandshake_:
           record-writer.apply-peer-record-size-limit (mfl-bytes + 1)
           record-reader.set-local-max-fragment-length mfl-bytes
 
-        cert-request-ctx/ByteArray? := null
+        cert-request/ParsedCertificateRequest? := null
         pre-finished-hash/ByteArray? := null
 
         if using-psk:
@@ -425,7 +498,7 @@ class ClientHandshake_:
           next-type := next-hdr.msg-type
           next-end := next-hdr.end-offset
           if next-type == HS-CERTIFICATE-REQUEST:
-            cert-request-ctx = parse-certificate-request-body hs-enc-reader next-end
+            cert-request = parse-certificate-request-body hs-enc-reader next-end
             cert-hdr := parse-handshake-header hs-enc-reader
                 --expected-type=HS-CERTIFICATE
                 --max-len=config.max-certificate-chain-size
@@ -433,14 +506,7 @@ class ClientHandshake_:
           else if next-type != HS-CERTIFICATE:
             throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected Certificate or CertificateRequest, got $next-type")
 
-          certs-der := parse-certificate-message-body hs-enc-reader next-end
-          leaf-spki := verify-certificate-chain certs-der
-              --server-name=server-name
-              --trust-roots=config.trust-roots
-              --spki-pins=config.spki-pins
-              --verify-time=config.verify-time
-              --allow-unsynced-clock=config.allow-unsynced-clock
-              --verify-hostname=config.verify-hostname
+          leaf-spki := read-and-verify-certificates_ hs-enc-reader next-end server-name config
           cert-transcript-hash := key-schedule.transcript-hash
 
           cv-hdr := parse-handshake-header hs-enc-reader
@@ -478,10 +544,8 @@ class ClientHandshake_:
         if not sent-ccs:
           record-writer.write-change-cipher-spec
 
-        if cert-request-ctx != null:
-          empty-cert := build-empty-client-certificate cert-request-ctx
-          key-schedule.add-transcript empty-cert
-          record-writer.write-handshake-flight empty-cert
+        if cert-request != null:
+          send-client-certificate_ config.client-certificate cert-request key-schedule record-writer
 
         client-fin-data := key-schedule.compute-finished-verify-data
             --base-key=hs-secrets.client-traffic-secret
@@ -537,6 +601,8 @@ class ClientHandshake_:
       if early-secret: early-secret.fill 0
       if hs-secrets: hs-secrets.clear
       if app-secrets and not is-exception: app-secrets.master-secret.fill 0
+      if collector: collector.close
+      if key-schedule: key-schedule.drop-transcript
       if is-exception:
         // Traffic secrets were never handed to a socket: wipe all of them.
         if app-secrets: app-secrets.clear
@@ -550,6 +616,51 @@ class ClientHandshake_:
           write-alert-best-effort record-writer ALERT-LEVEL-FATAL ALERT-HANDSHAKE-FAILURE
         record-writer.close
         record-reader.close
+
+  /**
+  Sends the client's `Certificate` and `CertificateVerify` in response to the
+    $request (RFC 8446 Section 4.4.2), or an empty `Certificate` if there is no
+    $certificate or it can't sign with a scheme the server accepts.
+  */
+  /**
+  Reads and verifies the server's certificates, and returns a copy of the leaf's
+    `SubjectPublicKeyInfo`.
+
+  This is a separate method so that the certificates (several KB) are garbage
+    when it returns. As a local variable of $perform they would stay alive
+    until the end of the handshake.
+  */
+  static read-and-verify-certificates_ reader/HandshakeReader end-offset/int server-name/string config/ClientConfig -> ByteArray:
+    certs-der := parse-certificate-message-body reader end-offset
+    leaf-spki := verify-certificate-chain certs-der
+        --server-name=server-name
+        --trust-roots=config.trust-roots
+        --spki-pins=config.spki-pins
+        --verify-time=config.verify-time
+        --allow-unsynced-clock=config.allow-unsynced-clock
+        --verify-hostname=config.verify-hostname
+    return leaf-spki.copy
+
+  static send-client-certificate_
+      certificate/ClientCertificate?
+      request/ParsedCertificateRequest
+      key-schedule/KeySchedule
+      record-writer/RecordWriter -> none:
+    scheme := certificate ? (certificate.select-tls13-scheme request.signature-algorithms) : null
+    if not scheme:
+      empty-cert := build-empty-client-certificate request.context
+      key-schedule.add-transcript empty-cert
+      record-writer.write-handshake-flight empty-cert
+      return
+    write-certificate-message
+        --certificates=certificate.certificates
+        --key-schedule=key-schedule
+        --record-writer=record-writer
+        --context=request.context
+    signature := certificate.sign-tls13 scheme key-schedule.transcript-hash
+    cv := build-certificate-verify --signature-scheme=scheme --signature=signature
+    key-schedule.add-transcript cv
+    record-writer.write-handshake-flight cv
 
   static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
     rec := record-reader.read-encrypted

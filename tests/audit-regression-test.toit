@@ -35,6 +35,7 @@ main:
   test-t9-tickets-and-config-validation
   test-r1-blocked-write-close-and-fatal-alert
   test-r1-deferred-key-update
+  test-receive-key-limit
   test-m1-max-fragment-length
   test-cork-out-flush
   test-client-negative-handshakes
@@ -301,7 +302,9 @@ test-t1-max-pending-handshakes -> none:
       --handshake-timeout=(Duration --s=5)
   expect-equals 0 srv-cfg.pending-handshakes
 
-  // Start 2 stalled handshakes (clients never send ClientHello).
+  // Start 2 handshakes that stall after the server has answered: the clients
+  // can't send anything after their ClientHello.
+  cli-cfg := ClientConfig --trust-roots=[anchor] --preferred-groups=[GROUP-SECP384R1]
   p1 := TestSocket.pair
   p2 := TestSocket.pair
   s1 := wrap-server-socket_ (p1[1] as TestSocket) srv-cfg
@@ -310,10 +313,15 @@ test-t1-max-pending-handshakes -> none:
   d2 := monitor.Latch
   task:: d1.set (catch: s1.handshake)
   task:: d2.set (catch: s2.handshake)
+  stalled := [p1[0], p2[0]].map: | raw/TestSocket |
+    // The record header and the ClientHello are the first two writes.
+    latch := raw.stall-next-write --n=3
+    task:: catch: (Socket.client raw --config=cli-cfg --server-name="test.local").handshake
+    latch
 
-  // Wait until both handshakes are active.
-  deadline := Time.monotonic-us + 1_000_000
-  while srv-cfg.pending-handshakes < 2 and Time.monotonic-us < deadline:
+  // Wait until the server has sent its flights.
+  deadline := Time.monotonic-us + 5_000_000
+  while ((p1[0] as TestSocket).write-calls_ < 3 or (p2[0] as TestSocket).write-calls_ < 3) and Time.monotonic-us < deadline:
     sleep --ms=5
   expect-equals 2 srv-cfg.pending-handshakes
 
@@ -339,6 +347,7 @@ test-t1-max-pending-handshakes -> none:
   expect (p4[1] as TestSocket).closed_
 
   // Close the 2 stalled clients and confirm pending count drops to 0.
+  stalled.do: (it as monitor.Latch).set null
   (p1[0] as TestSocket).close
   (p2[0] as TestSocket).close
   d1.get
@@ -346,7 +355,7 @@ test-t1-max-pending-handshakes -> none:
   expect-equals 0 srv-cfg.pending-handshakes
 
   // A subsequent real handshake now succeeds.
-  cli-cfg := ClientConfig --trust-roots=[anchor]
+  cli-cfg = ClientConfig --trust-roots=[anchor]
   conns := connected-tls-pair --server-config=srv-cfg --client-config=cli-cfg
   (conns[0] as Socket).close
   (conns[1] as Socket).close
@@ -523,8 +532,11 @@ test-t6-t7-t8-x509-and-sni -> none:
     ch-msg := read-client-hello-raw_ s-raw
     ch := parse-raw-client-hello_ ch-msg
     expect-not (ch.extensions.contains EXT-SERVER-NAME)
-    expect (ch.extensions.contains EXT-SIGNATURE-ALGORITHMS-CERT)
-    sac := ch.extensions[EXT-SIGNATURE-ALGORITHMS-CERT] as ByteArray
+    // Without signature_algorithms_cert, signature_algorithms applies to
+    // certificates too (RFC 8446 Section 4.2.3). With the TLS 1.2 fallback
+    // both lists are equal, so the client omits the redundant one.
+    sac := (ch.extensions.get EXT-SIGNATURE-ALGORITHMS-CERT
+        --if-absent=: ch.extensions[EXT-SIGNATURE-ALGORITHMS]) as ByteArray
     schemes := []
     list-len := BIG-ENDIAN.uint16 sac 0
     (list-len / 2).repeat: schemes.add (BIG-ENDIAN.uint16 sac (2 + it * 2))
@@ -770,7 +782,9 @@ test-t9-tickets-and-config-validation -> none:
       cr-ok
   )
   cr-ok-hdr := parse-handshake-header cr-ok-reader --expected-type=HS-CERTIFICATE-REQUEST
-  expect-equals #[0xaa, 0xbb] (parse-certificate-request-body cr-ok-reader cr-ok-hdr.end-offset)
+  cr-parsed := parse-certificate-request-body cr-ok-reader cr-ok-hdr.end-offset
+  expect-equals #[0xaa, 0xbb] cr-parsed.context
+  expect-equals [SIGNATURE-ECDSA-SECP256R1-SHA256] cr-parsed.signature-algorithms
 
   // 3) spki-pins validation (non-32-byte or non-ByteArray throws INVALID_ARGUMENT).
   expect-throws-prefix "INVALID_ARGUMENT":
@@ -884,6 +898,59 @@ test-r1-blocked-write-close-and-fatal-alert -> none:
   writer-done2.get
   c-tls2.close
   s-tls2.close
+
+// ---------------------------------------------------------------------------
+// The per-key record limit is a limit for the sender. The receiver asks for new
+// keys, but doesn't give up on the connection.
+
+test-receive-key-limit -> none:
+  suite := TLS-AES-128-GCM-SHA256
+  new-keys := : TrafficKeys --key=(ByteArray 16: it) --iv=(ByteArray 12: it)
+  records := TestSocket.pair
+  peer-keys := new-keys.call as TrafficKeys
+  reader := RecordReader (records[1] as TestSocket).in suite
+  read-keys := new-keys.call as TrafficKeys
+  reader.set-read-keys read-keys
+  [0, AEAD-HARD-SEQUENCE-LIMIT - 1, AEAD-HARD-SEQUENCE-LIMIT, 1 << 33].do: | seq/int |
+    read-keys.seq_ = seq
+    plain := "hello".to-byte-array + #[RECORD-TYPE-APPLICATION-DATA]
+    header := #[RECORD-TYPE-APPLICATION-DATA, 3, 3, 0, plain.size + 16]
+    encryptor := suite.new-encryptor peer-keys.key (peer-keys.tls12-nonce seq --explicit-nonce=null)
+    (records[0] as TestSocket).out.write header
+    (records[0] as TestSocket).out.write (encryptor.encrypt plain --authenticated-data=header)
+    expect-equals "hello" reader.read-encrypted.read-all.to-string
+    expect-equals (seq >= AEAD-KEY-UPDATE-THRESHOLD) reader.needs-key-update
+
+  bundle := make-server-cert-and-anchor
+  conns := connected-tls-pair
+      --server-config=(ServerConfig --certificate=bundle[0])
+      --client-config=(ClientConfig --trust-roots=[bundle[1]])
+  client := conns[0] as Socket
+  server := conns[1] as Socket
+  transfer := : | from/Socket to/Socket |
+    from.out.write "data"
+    expect-equals "data" to.in.read.to-string
+  transfer.call client server
+  expect-not server.pending-key-update_
+
+  // The client asks for new keys together with its next write, and only once.
+  transfer.call server client  // Also handles the session ticket.
+  client.record-reader_.read-keys_.seq_ = AEAD-KEY-UPDATE-THRESHOLD
+  server.record-writer_.write-keys_.seq_ = AEAD-KEY-UPDATE-THRESHOLD
+  transfer.call client server
+  expect server.pending-key-update_
+  expect client.requested-key-update_
+  old-secret := client.write-secret_
+  transfer.call client server
+  expect-identical old-secret client.write-secret_
+
+  transfer.call server client
+  expect-not client.requested-key-update_
+  expect-equals 1 client.record-reader_.read-keys_.seq_
+  transfer.call client server
+  transfer.call server client
+  client.close
+  server.close
 
 // ---------------------------------------------------------------------------
 // R1: KeyUpdate(update_requested=1) does not block reader while write mutex is held,
@@ -1433,14 +1500,33 @@ test-client-negative-handshakes -> none:
       (RecordWriter s-raw.out TLS-AES-128-GCM-SHA256).write-plaintext-handshake sh
     )
 
-  // 9) ServerHello missing supported_versions -> ALERT-PROTOCOL-VERSION.
+  // 9) ServerHello missing supported_versions -> ALERT-PROTOCOL-VERSION
+  //    when TLS 1.2 is disabled.
+  tls13-only-cfg := ClientConfig
+      --trust-roots=[anchor]
+      --preferred-groups=[GROUP-SECP256R1, GROUP-SECP384R1]
+      --cipher-suites=[TLS-AES-128-GCM-SHA256]
+      --no-tls12
   expect-alert ALERT-PROTOCOL-VERSION:
-    run-client-against-raw-server_ --client-config=base-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
+    run-client-against-raw-server_ --client-config=tls13-only-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
       s-eph := generate-ecdh-key-pair GROUP-SECP256R1
       sh := build-raw-server-hello_
           --random=(crypto.random --size=32)
           --session-id=ch1.session-id
           --suite-id=TLS-AES-128-GCM-SHA256.id
+          --extensions=[ext-key-share-server_ GROUP-SECP256R1 (encode-ecdh-key-share GROUP-SECP256R1 s-eph)]
+      (RecordWriter s-raw.out TLS-AES-128-GCM-SHA256).write-plaintext-handshake sh
+    )
+
+  // 9b) With the TLS 1.2 fallback, such a ServerHello is a TLS 1.2 ServerHello,
+  //     which must not contain a key_share -> ALERT-UNSUPPORTED-EXTENSION.
+  expect-alert ALERT-UNSUPPORTED-EXTENSION:
+    run-client-against-raw-server_ --client-config=base-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
+      s-eph := generate-ecdh-key-pair GROUP-SECP256R1
+      sh := build-raw-server-hello_
+          --random=(crypto.random --size=32)
+          --session-id=ch1.session-id
+          --suite-id=0xc02f
           --extensions=[ext-key-share-server_ GROUP-SECP256R1 (encode-ecdh-key-share GROUP-SECP256R1 s-eph)]
       (RecordWriter s-raw.out TLS-AES-128-GCM-SHA256).write-plaintext-handshake sh
     )
@@ -1503,3 +1589,96 @@ test-client-negative-handshakes -> none:
         --leaf-der=leaf-der
         --ee-extensions=[]
         --send-cert-request-no-sig=true
+
+  // TLS 1.2 fallback.
+  tls12-sh := :: | ch1/RawClientHelloInfo_ suite-id/int extensions/List |
+    random := crypto.random --size=32
+    build-raw-server-hello_ --random=random --session-id=#[] --suite-id=suite-id --extensions=extensions
+
+  // 15) TLS 1.2 ServerHello with the downgrade sentinel -> ALERT-ILLEGAL-PARAMETER.
+  expect-alert ALERT-ILLEGAL-PARAMETER:
+    run-client-against-raw-server_ --client-config=base-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
+      random := crypto.random --size=32
+      random.replace 24 #[0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
+      sh := build-raw-server-hello_ --random=random --session-id=#[] --suite-id=0xc02f --extensions=[]
+      (RecordWriter s-raw.out TLS-AES-128-GCM-SHA256).write-plaintext-handshake sh
+    )
+
+  // 16) TLS 1.2 ServerHello echoing the random session ID (resumption) -> ALERT-ILLEGAL-PARAMETER.
+  expect-alert ALERT-ILLEGAL-PARAMETER:
+    run-client-against-raw-server_ --client-config=base-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
+      sh := build-raw-server-hello_
+          --random=(crypto.random --size=32)
+          --session-id=ch1.session-id
+          --suite-id=0xc02f
+          --extensions=[]
+      (RecordWriter s-raw.out TLS-AES-128-GCM-SHA256).write-plaintext-handshake sh
+    )
+
+  // 17) TLS 1.2 ServerHello selecting an unoffered (CBC) suite -> ALERT-ILLEGAL-PARAMETER.
+  expect-alert ALERT-ILLEGAL-PARAMETER:
+    run-client-against-raw-server_ --client-config=base-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
+      sh := tls12-sh.call ch1 0xc013 []
+      (RecordWriter s-raw.out TLS-AES-128-GCM-SHA256).write-plaintext-handshake sh
+    )
+
+  // 18) supported_versions selecting TLS 1.2 -> ALERT-PROTOCOL-VERSION (RFC 8446 Section 4.2.1).
+  expect-alert ALERT-PROTOCOL-VERSION:
+    run-client-against-raw-server_ --client-config=base-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
+      sh := tls12-sh.call ch1 0xc02f [encode-ext_ EXT-SUPPORTED-VERSIONS #[0x03, 0x03]]
+      (RecordWriter s-raw.out TLS-AES-128-GCM-SHA256).write-plaintext-handshake sh
+    )
+
+  // 19) ChangeCipherSpec in the server's TLS 1.2 flight -> ALERT-UNEXPECTED-MESSAGE.
+  expect-alert ALERT-UNEXPECTED-MESSAGE:
+    run-client-against-raw-server_ --client-config=base-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
+      sh := tls12-sh.call ch1 0xc02f []
+      writer := RecordWriter s-raw.out TLS-AES-128-GCM-SHA256
+      writer.write-plaintext-handshake sh
+      writer.write-change-cipher-spec
+    )
+
+  // 20) Non-empty renegotiation_info -> ALERT-HANDSHAKE-FAILURE.
+  expect-alert ALERT-HANDSHAKE-FAILURE:
+    run-client-against-raw-server_ --client-config=base-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
+      sh := tls12-sh.call ch1 0xc02f [encode-ext_ EXT-RENEGOTIATION-INFO #[1, 0]]
+      (RecordWriter s-raw.out TLS-AES-128-GCM-SHA256).write-plaintext-handshake sh
+    )
+
+  // 21) TLS 1.2-only extension in a TLS 1.3 ServerHello -> ALERT-UNSUPPORTED-EXTENSION.
+  expect-alert ALERT-UNSUPPORTED-EXTENSION:
+    run-client-against-raw-server_ --client-config=base-cfg (:: | s-raw/TestSocket ch1/RawClientHelloInfo_ |
+      s-eph := generate-ecdh-key-pair GROUP-SECP256R1
+      sh := build-raw-server-hello_
+          --random=(crypto.random --size=32)
+          --session-id=ch1.session-id
+          --suite-id=TLS-AES-128-GCM-SHA256.id
+          --extensions=[
+            ext-supported-versions-13_,
+            ext-key-share-server_ GROUP-SECP256R1 (encode-ecdh-key-share GROUP-SECP256R1 s-eph),
+            encode-ext_ EXT-EXTENDED-MASTER-SECRET #[],
+          ]
+      (RecordWriter s-raw.out TLS-AES-128-GCM-SHA256).write-plaintext-handshake sh
+    )
+
+  // 22) The ClientHello offers TLS 1.2 unless disabled.
+  [base-cfg, tls13-only-cfg].do: | cfg/ClientConfig |
+    pair := TestSocket.pair
+    c-raw := pair[0] as TestSocket
+    s-raw := pair[1] as TestSocket
+    c-tls := Socket.client c-raw --config=cfg --server-name="test.local"
+    done := monitor.Latch
+    task:: done.set (catch: c-tls.handshake)
+    ch := parse-raw-client-hello_ (read-client-hello-raw_ s-raw)
+    versions := ch.extensions[EXT-SUPPORTED-VERSIONS] as ByteArray
+    if cfg.tls12:
+      expect-equals #[4, 0x03, 0x04, 0x03, 0x03] versions
+      expect (ch.extensions.contains EXT-EXTENDED-MASTER-SECRET)
+      expect (ch.extensions.contains EXT-RENEGOTIATION-INFO)
+      expect (ch.extensions.contains EXT-EC-POINT-FORMATS)
+    else:
+      expect-equals #[2, 0x03, 0x04] versions
+      expect-not (ch.extensions.contains EXT-EXTENDED-MASTER-SECRET)
+    s-raw.close
+    done.get
+    c-tls.close

@@ -369,32 +369,57 @@ civil-to-epoch-s_ year/int month/int day/int hh/int mm/int ss/int -> int:
 Verifies $child's X.509 signature using $issuer-spki-der.
 */
 verify-x509-signature child/ParsedX509Certificate issuer-spki-der/ByteArray -> bool:
-  oid := child.sig-alg-oid
-  if oid == OID-ECDSA-SHA256:
-    if child.sig-alg-params != null: return false
-    return verify-ecdsa-spki_ issuer-spki-der child.tbs-der child.signature-bytes EcKey.SHA-256
-  if oid == OID-ECDSA-SHA384:
-    if child.sig-alg-params != null: return false
-    return verify-ecdsa-spki_ issuer-spki-der child.tbs-der child.signature-bytes EcKey.SHA-384
-  if oid == OID-ECDSA-SHA512:
-    if child.sig-alg-params != null: return false
-    return verify-ecdsa-spki_ issuer-spki-der child.tbs-der child.signature-bytes EcKey.SHA-512
-  if oid == OID-RSA-SHA256:
-    if child.sig-alg-params != DER-NULL: return false
-    return verify-rsa-pkcs1-spki_ issuer-spki-der child.tbs-der child.signature-bytes RsaKey.SHA-256
-  if oid == OID-RSA-SHA384:
-    if child.sig-alg-params != DER-NULL: return false
-    return verify-rsa-pkcs1-spki_ issuer-spki-der child.tbs-der child.signature-bytes RsaKey.SHA-384
-  if oid == OID-RSA-SHA512:
-    if child.sig-alg-params != DER-NULL: return false
-    return verify-rsa-pkcs1-spki_ issuer-spki-der child.tbs-der child.signature-bytes RsaKey.SHA-512
-  if oid == OID-RSASSA-PSS:
-    return verify-x509-rsa-pss_ child issuer-spki-der
-  return false
+  return (x509-signature-error_ child issuer-spki-der) == null
 
-verify-ecdsa-spki_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
+/**
+Verifies $child's X.509 signature using $issuer-spki-der.
+
+Returns null if the signature is valid, and otherwise the reason why it isn't.
+*/
+x509-signature-error_ child/ParsedX509Certificate issuer-spki-der/ByteArray -> string?:
+  oid := child.sig-alg-oid
+  ecdsa-hash/int? := null
+  if oid == OID-ECDSA-SHA256: ecdsa-hash = EcKey.SHA-256
+  else if oid == OID-ECDSA-SHA384: ecdsa-hash = EcKey.SHA-384
+  else if oid == OID-ECDSA-SHA512: ecdsa-hash = EcKey.SHA-512
+  if ecdsa-hash:
+    if child.sig-alg-params != null: return "INVALID_ECDSA_PARAMS"
+    return ecdsa-signature-error_ issuer-spki-der child.tbs-der child.signature-bytes ecdsa-hash
+
+  rsa-hash/int? := null
+  if oid == OID-RSA-SHA256: rsa-hash = RsaKey.SHA-256
+  else if oid == OID-RSA-SHA384: rsa-hash = RsaKey.SHA-384
+  else if oid == OID-RSA-SHA512: rsa-hash = RsaKey.SHA-512
+  if rsa-hash:
+    if child.sig-alg-params != DER-NULL: return "INVALID_RSA_PARAMS"
+    return rsa-pkcs1-signature-error_ issuer-spki-der child.tbs-der child.signature-bytes rsa-hash
+
+  if oid == OID-RSASSA-PSS:
+    return (verify-x509-rsa-pss_ child issuer-spki-der) ? null : INVALID-SIGNATURE_
+  return "UNSUPPORTED_SIGNATURE_ALGORITHM"
+
+INVALID-SIGNATURE_ ::= "INVALID_SIGNATURE"
+
+/**
+Verifies an ECDSA $signature (DER) over $message with the P-256, P-384, or P-521
+  key in $spki-der, hashing with $hash-id (`EcKey.SHA-256`, ...).
+
+Unlike TLS 1.3 `CertificateVerify`, TLS 1.2 does not bind the hash to the curve.
+*/
+verify-ecdsa-spki-signature spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
+  return (ecdsa-signature-error_ spki-der message signature hash-id) == null
+
+/**
+Verifies an RSASSA-PKCS1-v1_5 $signature over $message with the RSA key in
+  $spki-der, hashing with $hash-id (`RsaKey.SHA-256`, ...).
+*/
+verify-rsa-pkcs1-spki-signature spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
+  return (rsa-pkcs1-signature-error_ spki-der message signature hash-id) == null
+
+/** Returns null if the $signature is valid, and otherwise the reason why it isn't. */
+ecdsa-signature-error_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> string?:
   ok := false
-  catch --unwind=(: is-unrecoverable-error it):
+  error := catch --unwind=(: is-unrecoverable-error it):
     root := DerReader spki-der
     seq := root.read-child 0x30
     if root.has-more: throw "TRAILING"
@@ -414,16 +439,19 @@ verify-ecdsa-spki_ spki-der/ByteArray message/ByteArray signature/ByteArray hash
     if not valid-point: throw "UNSUPPORTED_EC_CURVE"
     pub := EcKey.parse-public spki-der
     ok = pub.verify message signature --hash=hash-id
-  return ok
+  if error: return "$error"
+  return ok ? null : INVALID-SIGNATURE_
 
-verify-rsa-pkcs1-spki_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> bool:
+/** Returns null if the $signature is valid, and otherwise the reason why it isn't. */
+rsa-pkcs1-signature-error_ spki-der/ByteArray message/ByteArray signature/ByteArray hash-id/int -> string?:
   if not (RsaPublicKey.from-spki spki-der --allow-pss-spki=false):
-    return false
+    return "UNSUPPORTED_RSA_KEY"
   ok := false
-  catch --unwind=(: is-unrecoverable-error it):
+  error := catch --unwind=(: is-unrecoverable-error it):
     pub := RsaKey.parse-public spki-der
     ok = pub.verify message signature --hash=hash-id
-  return ok
+  if error: return "$error"
+  return ok ? null : INVALID-SIGNATURE_
 
 verify-x509-rsa-pss_ child/ParsedX509Certificate issuer-spki-der/ByteArray -> bool:
   if not child.sig-alg-params: return false
@@ -502,13 +530,13 @@ verify-certificate-chain
       validate-intermediate-ca_ issuer depth effective-now --unsynced-clock=unsynced-clock
       if child.issuer-dn-der != issuer.subject-dn-der:
         throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain issuer/subject mismatch")
-      if not (verify-x509-signature child issuer.spki-der):
-        throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain signature verification failed")
+      check-issued-by_ child issuer
       if spki-matches-any_ issuer.spki-sha256 spki-pins:
         return leaf.spki-der
     throw (TlsAlertException.fatal ALERT-UNKNOWN-CA "No trust roots matched server certificate")
 
   anchored := false
+  anchor-error/string? := null
   for depth := 0; depth < chain.size; depth++:
     child := chain[depth]
     if depth > 0:
@@ -523,7 +551,7 @@ verify-certificate-chain
     if depth > 0 and matches-trust-anchor_ child trust-roots:
       anchored = true
       break
-    matched-anchor := signed-by-trust-anchor_ child trust-roots
+    matched-anchor := signed-by-trust-anchor_ child trust-roots: anchor-error = it
     if matched-anchor:
       anchored = true
       if not pin-matched:
@@ -537,11 +565,11 @@ verify-certificate-chain
     issuer := chain[depth + 1]
     if child.issuer-dn-der != issuer.subject-dn-der:
       throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain issuer/subject mismatch")
-    if not (verify-x509-signature child issuer.spki-der):
-      throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain signature verification failed")
+    check-issued-by_ child issuer
 
   if not anchored:
-    throw (TlsAlertException.fatal ALERT-UNKNOWN-CA "Certificate chain not anchored in trust roots")
+    details := anchor-error ? " (a trust root has the right name, but: $anchor-error)" : ""
+    throw (TlsAlertException.fatal ALERT-UNKNOWN-CA "Certificate chain not anchored in trust roots$details")
   if not pin-matched:
     throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain did not match any configured SPKI pin")
 
@@ -605,12 +633,29 @@ matches-trust-anchor_ cert/ParsedX509Certificate trust-roots/List -> bool:
       return true
   return false
 
-signed-by-trust-anchor_ child/ParsedX509Certificate trust-roots/List -> TrustAnchor?:
+/** Checks that $child is signed by the key of the $issuer certificate. */
+check-issued-by_ child/ParsedX509Certificate issuer/ParsedX509Certificate -> none:
+  // A verification can take a big part of a second on a microcontroller, and
+  // blocks the whole process. Let other tasks run between them.
+  yield
+  error := x509-signature-error_ child issuer.spki-der
+  if error:
+    throw (TlsAlertException.fatal ALERT-BAD-CERTIFICATE "Certificate chain signature verification failed: $error")
+
+/**
+Returns the trust anchor that signed $child, or null.
+
+Calls $on-error with the reason if an anchor has the name of the issuer, but the
+  signature can't be verified with its key.
+*/
+signed-by-trust-anchor_ child/ParsedX509Certificate trust-roots/List [on-error] -> TrustAnchor?:
   trust-roots.do: | item |
     anchor := item as TrustAnchor
     if child.issuer-dn-der == anchor.subject-dn-der:
-      if verify-x509-signature child anchor.spki-der:
-        return anchor
+      yield  // See $check-issued-by_.
+      error := x509-signature-error_ child anchor.spki-der
+      if not error: return anchor
+      on-error.call error
   return null
 
 spki-matches-any_ digest/ByteArray pins/List -> bool:

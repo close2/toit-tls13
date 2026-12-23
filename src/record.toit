@@ -10,7 +10,7 @@ import .cipher-suite
 import .constants
 import .key-schedule
 
-/** Chunk size per `Aead_.add` call to keep transient heap small. */
+/** Chunk size per `Aead_.add` call when encrypting, to keep transient heap small. */
 AEAD-CHUNK-SIZE_ ::= 512
 /** Maximum dummy ChangeCipherSpec records permitted during a handshake. */
 MAX-CCS-RECORDS_ ::= 2
@@ -18,6 +18,8 @@ MAX-CCS-RECORDS_ ::= 2
 MAX-CONTROL-RECORDS_ ::= 16
 /** Handshake flight coalescing buffer size. */
 HS-CORK-SIZE_ ::= 1024
+/** The wire buffer of a $RecordWriter grows in steps of this size. */
+WIRE-BUF-GRANULARITY_ ::= 256
 /** Padding slack tolerated on top of a negotiated RFC 6066 `max_fragment_length`. */
 MFL-PADDING-SLACK_ ::= 256
 
@@ -42,7 +44,7 @@ class TrafficKeys:
     iv_ = iv
 
   static from-secret suite/CipherSuite traffic-secret/ByteArray -> TrafficKeys:
-    derived := (KeySchedule suite).derive-traffic-keys traffic-secret
+    derived := derive-traffic-keys_ suite traffic-secret
     return TrafficKeys --key=derived.key --iv=derived.iv
 
   key -> ByteArray:
@@ -54,7 +56,8 @@ class TrafficKeys:
     return seq_ >= AEAD-KEY-UPDATE-THRESHOLD
 
   /**
-  Computes the 12-byte AEAD per-record nonce `iv XOR uint64_be(seq++)`.
+  Computes the 12-byte AEAD per-record nonce `iv XOR uint64_be(seq++)` for a
+    record that we encrypt.
   */
   next-nonce -> ByteArray:
     if not iv_: throw "TRAFFIC_KEYS_CLEARED"
@@ -62,6 +65,53 @@ class TrafficKeys:
       throw (TlsAlertException.fatal ALERT-INTERNAL-ERROR "AEAD record limit exceeded")
     nonce := iv_.copy
     seq := seq_++
+    8.repeat:
+      shift := (7 - it) * 8
+      nonce[4 + it] ^= (seq >> shift) & 0xff
+    return nonce
+
+  /**
+  Computes the same nonce as $next-nonce for a record that the peer encrypted.
+
+  The $AEAD-HARD-SEQUENCE-LIMIT is a limit for the sender: it keeps the
+    ciphertexts of one key indistinguishable from random data. Refusing to
+    decrypt further records doesn't undo that a peer exceeds it, and many peers
+    never update their keys on their own. See $RecordReader.needs-key-update.
+  */
+  next-read-nonce -> ByteArray:
+    return tls12-nonce next-sequence --explicit-nonce=null
+
+  /**
+  Returns the current 64-bit record sequence number and increments it.
+
+  Used by TLS 1.2 record protection, where the sequence number is part of the
+    additional data (RFC 5246 Section 6.2.3.3).
+
+  TLS 1.2 has no KeyUpdate, so the TLS 1.3 limit ($AEAD-HARD-SEQUENCE-LIMIT)
+    doesn't apply: it would end long-lived connections (for example MQTT
+    subscriptions) after a few days. The sequence number must not wrap
+    (RFC 5246 Section 6.1).
+  */
+  next-sequence -> int:
+    if seq_ == int.MAX:
+      throw (TlsAlertException.fatal ALERT-INTERNAL-ERROR "Record sequence number exhausted")
+    return seq_++
+
+  /**
+  Computes the 12-byte TLS 1.2 AEAD nonce for the record with sequence number $seq.
+
+  With an $explicit-nonce (AES-GCM, RFC 5288 Section 3) the nonce is the 4-byte
+    implicit salt followed by the 8-byte explicit nonce. Without (ChaCha20-Poly1305,
+    RFC 7905 Section 2) it is the 12-byte IV XORed with the sequence number.
+  */
+  tls12-nonce seq/int --explicit-nonce/ByteArray? -> ByteArray:
+    if not iv_: throw "TRAFFIC_KEYS_CLEARED"
+    if explicit-nonce:
+      nonce := ByteArray 12
+      nonce.replace 0 iv_
+      nonce.replace 4 explicit-nonce
+      return nonce
+    nonce := iv_.copy
     8.repeat:
       shift := (7 - it) * 8
       nonce[4 + it] ^= (seq >> shift) & 0xff
@@ -77,7 +127,19 @@ class TrafficKeys:
       iv_ = null
 
 /**
-Decrypted TLS 1.3 record delivered by $RecordReader.read-encrypted.
+Builds the 13-byte TLS 1.2 AEAD additional data
+  `seq_num || type || version || length` (RFC 5246 Section 6.2.3.3).
+*/
+tls12-additional-data seq/int content-type/int length/int -> ByteArray:
+  aad := ByteArray 13
+  BIG-ENDIAN.put-int64 aad 0 seq
+  aad[8] = content-type
+  BIG-ENDIAN.put-uint16 aad 9 LEGACY-VERSION-TLS12
+  BIG-ENDIAN.put-uint16 aad 11 length
+  return aad
+
+/**
+Decrypted record delivered by $RecordReader.read-encrypted.
 */
 class DecryptedRecord:
   /** Inner TLS 1.3 content type (`22` handshake, `23` application data). */
@@ -127,7 +189,12 @@ class RecordWriter:
 
   // Reusable per-connection buffer holding one complete encrypted record
   // (header + ciphertext + tag), so each record is a single `writer_.write`.
+  // Only as big as the biggest record so far: see $ensure-wire-buf_.
   wire-buf_/ByteArray? := null
+
+  // TLS 1.2 record protection: `null` for TLS 1.3, otherwise the size of the
+  // explicit per-record nonce (8 for AES-GCM, 0 for ChaCha20-Poly1305).
+  tls12-explicit-nonce-size_/int? := null
 
   constructor .writer_ .suite_ --max-plaintext-size/int=DEFAULT-WRITE-RECORD-SIZE:
     max-plaintext-size_ = clamp-record-size_ max-plaintext-size
@@ -145,13 +212,31 @@ class RecordWriter:
     if write-keys_: write-keys_.clear
     write-keys_ = keys
 
+  /**
+  Installs TLS 1.2 AEAD write keys (after sending `ChangeCipherSpec`).
+
+  From now on records carry their real content type in the header, and
+    $explicit-nonce-size bytes of explicit nonce precede the ciphertext.
+  */
+  set-tls12-write-keys keys/TrafficKeys --explicit-nonce-size/int -> none:
+    set-write-keys keys
+    tls12-explicit-nonce-size_ = explicit-nonce-size
+
+  /**
+  Applies a peer's TLS 1.2 plaintext size limit (from `record_size_limit` or
+    `max_fragment_length`). Unlike in TLS 1.3 there is no inner content type.
+  */
+  apply-tls12-plaintext-limit limit/int -> none:
+    max-plaintext-size_ = min max-plaintext-size_ limit
+
   /** Returns `true` once encrypted record writing is active. */
   is-encrypted -> bool:
     return write-keys_ != null
 
   /** Returns `true` when the active write key should be rotated via `KeyUpdate`. */
   needs-key-update -> bool:
-    return write-keys_ != null and write-keys_.needs-key-update
+    // TLS 1.2 has no KeyUpdate.
+    return write-keys_ != null and tls12-explicit-nonce-size_ == null and write-keys_.needs-key-update
 
   /**
   Applies a peer's RFC 8449 `record_size_limit`.
@@ -217,6 +302,8 @@ class RecordWriter:
         hs-cork-buf_.fill 0
         hs-cork-buf_ = null
         hs-cork-len_ = 0
+        // Handshake records are bigger than those of many applications.
+        wire-buf_ = null
 
   /**
   Encrypts and writes $data[from..to] as one or more TLSInnerPlaintext records
@@ -230,14 +317,14 @@ class RecordWriter:
     keys := write-keys_
     if not keys: throw "WRITE_KEYS_NOT_SET"
     if to == from: return 0
+    if tls12-explicit-nonce-size_ != null:
+      return write-encrypted-tls12_ keys data from to --content-type=content-type
 
     List.chunk-up from to max-plaintext-size_: | r-from r-to r-len |
       inner-len := r-len + 1
       wire-len := inner-len + suite_.tag-size
       total := RECORD-HEADER-SIZE + wire-len
-      if not wire-buf_ or wire-buf_.size < total:
-        wire-buf_ = ByteArray (RECORD-HEADER-SIZE + max-plaintext-size_ + 1 + suite_.tag-size)
-      wire := wire-buf_
+      wire := ensure-wire-buf_ total --max=(RECORD-HEADER-SIZE + max-plaintext-size_ + 1 + suite_.tag-size)
       wire[0] = RECORD-TYPE-APPLICATION-DATA
       BIG-ENDIAN.put-uint16 wire 1 LEGACY-VERSION-TLS12
       BIG-ENDIAN.put-uint16 wire 3 wire-len
@@ -267,6 +354,58 @@ class RecordWriter:
         encryptor.close
       writer_.write wire 0 total
     return to - from
+
+  write-encrypted-tls12_ keys/TrafficKeys data/io.Data from/int to/int --content-type/int -> int:
+    explicit-size := tls12-explicit-nonce-size_ as int
+    List.chunk-up from to max-plaintext-size_: | r-from r-to r-len |
+      wire-len := explicit-size + r-len + suite_.tag-size
+      total := RECORD-HEADER-SIZE + wire-len
+      wire := ensure-wire-buf_ total --max=(RECORD-HEADER-SIZE + explicit-size + max-plaintext-size_ + suite_.tag-size)
+      wire[0] = content-type
+      BIG-ENDIAN.put-uint16 wire 1 LEGACY-VERSION-TLS12
+      BIG-ENDIAN.put-uint16 wire 3 wire-len
+      seq := keys.next-sequence
+      explicit/ByteArray? := null
+      if explicit-size > 0:
+        // The sequence number is a unique, never repeating explicit nonce.
+        explicit = ByteArray explicit-size
+        BIG-ENDIAN.put-int64 explicit 0 seq
+        wire.replace RECORD-HEADER-SIZE explicit
+      nonce := keys.tls12-nonce seq --explicit-nonce=explicit
+      encryptor := suite_.new-encryptor keys.key nonce
+      try:
+        encryptor.start --authenticated-data=(tls12-additional-data seq content-type r-len)
+        offset := RECORD-HEADER-SIZE + explicit-size
+        List.chunk-up r-from r-to AEAD-CHUNK-SIZE_: | c-from c-to c-len |
+          chunk := ByteArray c-len
+          data.write-to-byte-array chunk --at=0 c-from c-to
+          ct := encryptor.add chunk
+          wire.replace offset ct
+          offset += ct.size
+          if c-to != r-to: yield
+        tail := encryptor.finish
+        wire.replace offset tail
+        offset += tail.size
+        if offset != total: throw "INTERNAL_ERROR: AEAD output size mismatch"
+      finally:
+        encryptor.close
+      writer_.write wire 0 total
+    return to - from
+
+  /**
+  Returns a wire buffer of at least $size bytes, where $max is the size of the
+    biggest possible record.
+
+  Many connections only send small messages, so the buffer grows with the
+    records instead of having the maximum size from the start.
+  */
+  ensure-wire-buf_ size/int --max/int -> ByteArray:
+    buffer := wire-buf_
+    if not buffer or buffer.size < size:
+      wire-buf_ = null  // Lets the garbage collector free it for the bigger one.
+      buffer = ByteArray (min max (round-up size WIRE-BUF-GRANULARITY_))
+      wire-buf_ = buffer
+    return buffer
 
   /** Clears retained traffic keys, the wire buffer, and any handshake cork buffer. */
   close -> none:
@@ -299,11 +438,23 @@ class RecordReader:
   require-close-notify/bool := true
   local-record-size-limit_/int? := null
   local-max-fragment-length_/int? := null
+  /**
+  Whether warning alerts (other than `close_notify`) are ignored.
+
+  TLS 1.2 peers may send warnings (for example `unrecognized_name`) and
+    continue. In TLS 1.3 all alerts except `close_notify` and `user_canceled`
+    are fatal (RFC 8446 Section 6.2).
+  */
+  ignore-warning-alerts/bool := false
 
   plaintext-hs-remaining_/int := 0
   peer-closed_/bool := false
+  // See $RecordWriter.tls12-explicit-nonce-size_.
+  tls12-explicit-nonce-size_/int? := null
   ccs-count_/int := 0
   control-record-count_/int := 0
+  // Whether $read-encrypted waits for a record of which it hasn't consumed anything yet.
+  waiting-for-record_/bool := false
 
   constructor .reader_ .suite_ --.require-close-notify=true:
 
@@ -315,6 +466,23 @@ class RecordReader:
   set-read-keys keys/TrafficKeys -> none:
     if read-keys_: read-keys_.clear
     read-keys_ = keys
+
+  /**
+  Installs TLS 1.2 AEAD read keys (after receiving `ChangeCipherSpec`).
+
+  See $RecordWriter.set-tls12-write-keys.
+  */
+  set-tls12-read-keys keys/TrafficKeys --explicit-nonce-size/int -> none:
+    set-read-keys keys
+    tls12-explicit-nonce-size_ = explicit-nonce-size
+
+  /**
+  Returns `true` when the peer has used its key for so many records that it
+    should be asked for a `KeyUpdate`.
+  */
+  needs-key-update -> bool:
+    // TLS 1.2 has no KeyUpdate.
+    return read-keys_ != null and tls12-explicit-nonce-size_ == null and read-keys_.needs-key-update
 
   /** Enforces RFC 8449 `record_size_limit` on decrypted incoming records. */
   set-local-record-size-limit limit/int -> none:
@@ -330,6 +498,17 @@ class RecordReader:
   /** Returns `true` if the peer sent `close_notify`. */
   is-peer-closed -> bool:
     return peer-closed_
+
+  /**
+  Whether an interrupted $read-encrypted can simply be called again.
+
+  This is the case if it was interrupted (by a timeout or by canceling the
+    task) before it consumed any byte of a record. After that, the already
+    consumed part of the record is lost, and the stream can't be decrypted
+    anymore.
+  */
+  is-resumable -> bool:
+    return waiting-for-record_
 
   /** Tracks consecutive non-payload control records and aborts floods. */
   note-control-record -> none:
@@ -395,6 +574,40 @@ class RecordReader:
     return chunk
 
   /**
+  Reads the peer's TLS 1.2 `ChangeCipherSpec` record.
+
+  Plaintext alerts before it are processed (fatal alerts throw). Any other
+    record, or remaining bytes of a plaintext handshake record, are an error.
+  */
+  read-tls12-change-cipher-spec -> none:
+    if plaintext-hs-remaining_ != 0:
+      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Handshake data before ChangeCipherSpec")
+    while true:
+      if not reader_.try-ensure-buffered RECORD-HEADER-SIZE:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Unexpected EOF before ChangeCipherSpec")
+      header := reader_.read-bytes RECORD-HEADER-SIZE
+      record-type := header[0]
+      version := BIG-ENDIAN.uint16 header 1
+      length := BIG-ENDIAN.uint16 header 3
+      if version != LEGACY-VERSION-TLS12:
+        throw (TlsAlertException.fatal ALERT-PROTOCOL-VERSION "Unexpected record version $version")
+      if record-type == RECORD-TYPE-ALERT:
+        if length != 2 or not reader_.try-ensure-buffered 2:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Malformed alert record")
+        alert-bytes := reader_.read-bytes 2
+        if handle-alert_ alert-bytes[0] alert-bytes[1]:
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "close_notify before ChangeCipherSpec")
+        note-control-record
+        continue
+      if record-type != RECORD-TYPE-CHANGE-CIPHER-SPEC:
+        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected ChangeCipherSpec, got $record-type")
+      if length != 1 or not reader_.try-ensure-buffered 1:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Malformed ChangeCipherSpec")
+      if reader_.read-byte != 1:
+        throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid ChangeCipherSpec payload")
+      return
+
+  /**
   Returns `true` if bytes remain inside the current plaintext handshake record.
   */
   has-buffered-plaintext-handshake -> bool:
@@ -408,14 +621,17 @@ class RecordReader:
     if peer-closed_: return null
     keys := read-keys_
     if not keys: throw "READ_KEYS_NOT_SET"
+    if tls12-explicit-nonce-size_ != null: return read-encrypted-tls12_ keys
 
     while true:
+      waiting-for-record_ = true
       if not reader_.try-ensure-buffered 1:
         if peer-closed_ or not require-close-notify:
           return null
         throw io.Reader.UNEXPECTED-END-OF-READER
       if not reader_.try-ensure-buffered RECORD-HEADER-SIZE:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated TLS record header")
+      waiting-for-record_ = false
       header := reader_.read-bytes RECORD-HEADER-SIZE
       record-type := header[0]
       version := BIG-ENDIAN.uint16 header 1
@@ -460,20 +676,22 @@ class RecordReader:
         throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Encrypted record exceeds max_fragment_length")
 
       ciphertext-len := wire-len - suite_.tag-size
-      nonce := keys.next-nonce
+      nonce := keys.next-read-nonce
       decryptor := suite_.new-decryptor keys.key nonce
       slices := []
       try:
         decryptor.start --authenticated-data=header
         remaining := ciphertext-len
         while remaining > 0:
-          encrypted := reader_.read --max-size=(min remaining AEAD-CHUNK-SIZE_)
+          encrypted := reader_.read --max-size=remaining
           if not encrypted:
             throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Unexpected EOF inside encrypted record")
           remaining -= encrypted.size
-          // Copy slice before passing to Aead_.add so internal buffer reuse
-          // never mutates io.Reader's buffered ByteArray.
-          plain := decryptor.add encrypted.copy
+          // The reader has handed over these bytes, so the decryptor may
+          // reuse them: it writes the plaintext of the next chunk into them
+          // (only within the slice, if the next chunk fits). This saves a
+          // copy of every received byte.
+          plain := decryptor.add encrypted
           if plain.size > 0: slices.add plain
         if not reader_.try-ensure-buffered suite_.tag-size:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated AEAD tag")
@@ -523,6 +741,92 @@ class RecordReader:
 
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Invalid inner content type $inner-type")
 
+  read-encrypted-tls12_ keys/TrafficKeys -> DecryptedRecord?:
+    explicit-size := tls12-explicit-nonce-size_ as int
+    tag-size := suite_.tag-size
+    while true:
+      waiting-for-record_ = true
+      if not reader_.try-ensure-buffered 1:
+        if peer-closed_ or not require-close-notify:
+          return null
+        throw io.Reader.UNEXPECTED-END-OF-READER
+      if not reader_.try-ensure-buffered RECORD-HEADER-SIZE:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated TLS record header")
+      waiting-for-record_ = false
+      header := reader_.read-bytes RECORD-HEADER-SIZE
+      record-type := header[0]
+      version := BIG-ENDIAN.uint16 header 1
+      wire-len := BIG-ENDIAN.uint16 header 3
+
+      if record-type != RECORD-TYPE-APPLICATION-DATA
+          and record-type != RECORD-TYPE-HANDSHAKE
+          and record-type != RECORD-TYPE-ALERT:
+        // This includes ChangeCipherSpec: renegotiation is not supported.
+        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected record type $record-type")
+      if version != LEGACY-VERSION-TLS12:
+        throw (TlsAlertException.fatal ALERT-PROTOCOL-VERSION "Unexpected record version $version")
+      if wire-len < explicit-size + tag-size:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Encrypted record shorter than nonce + tag")
+      plaintext-len := wire-len - explicit-size - tag-size
+      // RFC 5246 Section 6.2.3: at most 2^14 + 2048 bytes of ciphertext;
+      // AEAD ciphers do not expand, so the plaintext limit of 2^14 applies.
+      if plaintext-len > MAX-PLAINTEXT-SIZE:
+        throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Encrypted record exceeds 2^14 bytes of plaintext")
+      if local-record-size-limit_ and plaintext-len > local-record-size-limit_:
+        throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Record exceeds local record_size_limit")
+      if local-max-fragment-length_ and plaintext-len > local-max-fragment-length_:
+        throw (TlsAlertException.fatal ALERT-RECORD-OVERFLOW "Record exceeds max_fragment_length")
+
+      seq := keys.next-sequence
+      explicit/ByteArray? := null
+      if explicit-size > 0:
+        if not reader_.try-ensure-buffered explicit-size:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated explicit nonce")
+        explicit = reader_.read-bytes explicit-size
+      nonce := keys.tls12-nonce seq --explicit-nonce=explicit
+      decryptor := suite_.new-decryptor keys.key nonce
+      slices := []
+      try:
+        decryptor.start --authenticated-data=(tls12-additional-data seq record-type plaintext-len)
+        remaining := plaintext-len
+        while remaining > 0:
+          encrypted := reader_.read --max-size=remaining
+          if not encrypted:
+            throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Unexpected EOF inside encrypted record")
+          remaining -= encrypted.size
+          // See $read-encrypted: the decryptor may reuse the bytes.
+          plain := decryptor.add encrypted
+          if plain.size > 0: slices.add plain
+        if not reader_.try-ensure-buffered tag-size:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated AEAD tag")
+        tag := reader_.read-bytes tag-size
+        tail/ByteArray? := null
+        err := catch --unwind=(: it != "INVALID_SIGNATURE" and it != "UNKNOWN_ERROR"):
+          tail = decryptor.verify tag
+        if err:
+          throw (TlsAlertException.fatal ALERT-BAD-RECORD-MAC "AEAD tag verification failed ($err)")
+        if tail and tail.size > 0:
+          slices.add tail
+      finally:
+        decryptor.close
+
+      if record-type == RECORD-TYPE-ALERT:
+        alert-payload := join-slices_ slices
+        if alert-payload.size != 2:
+          throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid encrypted alert payload")
+        if handle-alert_ alert-payload[0] alert-payload[1]:
+          return null
+        note-control-record
+        continue
+
+      if slices.is-empty:
+        if record-type == RECORD-TYPE-HANDSHAKE:
+          // RFC 5246 Section 6.2.1: no zero-length handshake fragments.
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Empty handshake record")
+        note-control-record
+        continue
+      return DecryptedRecord record-type slices
+
   /** Clears retained traffic keys. */
   close -> none:
     if read-keys_:
@@ -538,6 +842,8 @@ class RecordReader:
       peer-closed_ = true
       return true
     if level == ALERT-LEVEL-WARNING and description == ALERT-USER-CANCELED:
+      return false
+    if level == ALERT-LEVEL-WARNING and ignore-warning-alerts:
       return false
     throw (TlsAlertException
         --level=level
