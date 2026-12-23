@@ -193,41 +193,29 @@ class Tls12Config:
     return null
 
   /**
-  Continues a client handshake after the server selected TLS 1.2 in $server-hello.
+  Prepares the rest of a client handshake after the server selected TLS 1.2 in
+    $server-hello.
 
-  The $transcript must contain the `ClientHello` and the `ServerHello`. The
-    $hs-reader is positioned right after the `ServerHello`.
+  The $hs-reader is positioned right after the `ServerHello`.
+
+  The caller must set the public fields of the returned handshake before
+    calling $Tls12ClientHandshake_.run.
   */
-  continue-client-handshake_
-      --config/ClientConfig
-      --server-name/string
-      --server-hello/ParsedServerHello
-      --offered-session-id/ByteArray
-      --client-random/ByteArray
+  start-client-handshake_ config/ClientConfig server-hello/ParsedServerHello
       --hs-reader/HandshakeReader
       --record-reader/RecordReader
-      --record-writer/RecordWriter
-      --transcript/KeySchedule
-      --key-share-group/int
-      --key-share/EcKeyPair -> HandshakeSession:
+      --record-writer/RecordWriter -> Tls12ClientHandshake_:
     suite := find-suite server-hello.cipher-suite-id
     if not suite:
       throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server selected unoffered cipher suite")
-    handshake := Tls12ClientHandshake_
+    return Tls12ClientHandshake_
         --config=config
         --tls12=this
         --suite=suite
-        --server-name=server-name
         --server-hello=server-hello
-        --client-random=client-random
         --hs-reader=hs-reader
         --record-reader=record-reader
         --record-writer=record-writer
-        --transcript=transcript
-    return handshake.run
-        --offered-session-id=offered-session-id
-        --key-share-group=key-share-group
-        --key-share=key-share
 
 /**
 The TLS 1.2 pseudorandom function (RFC 5246 Section 5) using the HMAC of
@@ -271,38 +259,39 @@ class Tls12ClientHandshake_:
   config_/ClientConfig
   tls12_/Tls12Config
   suite_/Tls12CipherSuite
-  server-name_/string
   server-hello_/ParsedServerHello
-  client-random_/ByteArray
   hs-reader_/HandshakeReader
   record-reader_/RecordReader
   record-writer_/RecordWriter
-  transcript_/KeySchedule
   hello-requests_/int := 0
+
+  // These are fields, and not arguments, to keep the number of combinations of
+  // argument types small that the compiler analyzes.
+  server-name/string := ""
+  offered-session-id/ByteArray := #[]
+  client-random/ByteArray := #[]
+  // Must contain the `ClientHello` and the `ServerHello`.
+  transcript/KeySchedule? := null
+  key-share-group/int := 0
+  key-share/EcKeyPair? := null
 
   constructor
       --config/ClientConfig
       --tls12/Tls12Config
       --suite/Tls12CipherSuite
-      --server-name/string
       --server-hello/ParsedServerHello
-      --client-random/ByteArray
       --hs-reader/HandshakeReader
       --record-reader/RecordReader
-      --record-writer/RecordWriter
-      --transcript/KeySchedule:
+      --record-writer/RecordWriter:
     config_ = config
     tls12_ = tls12
     suite_ = suite
-    server-name_ = server-name
     server-hello_ = server-hello
-    client-random_ = client-random
     hs-reader_ = hs-reader
     record-reader_ = record-reader
     record-writer_ = record-writer
-    transcript_ = transcript
 
-  run --offered-session-id/ByteArray --key-share-group/int --key-share/EcKeyPair -> HandshakeSession:
+  run -> HandshakeSession:
     sh := server-hello_
     aead := suite_.aead
 
@@ -321,7 +310,7 @@ class Tls12ClientHandshake_:
 
     apply-record-limits_
 
-    hs-reader_.set-transcript-sink (:: | b from to | transcript_.add-transcript b from to)
+    hs-reader_.set-transcript-sink (:: | b from to | transcript.add-transcript b from to)
 
     // Server Certificate.
     cert-hdr := read-header_ hs-reader_
@@ -350,7 +339,7 @@ class Tls12ClientHandshake_:
       throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid ServerKeyExchange signature length")
     // RFC 8422 Section 5.4: the signature covers both randoms and the parameters.
     signed := ByteArray (64 + params-end)
-    signed.replace 0 client-random_
+    signed.replace 0 client-random
     signed.replace 32 sh.random
     signed.replace 64 ske 0 params-end
     verify-signature_ scheme signed ske[params-end + 4..] leaf-spki
@@ -398,14 +387,14 @@ class Tls12ClientHandshake_:
 
       if sh.extended-master-secret:
         // RFC 7627 Section 4: the session hash covers everything up to ClientKeyExchange.
-        master = tls12-prf aead pre-master "extended master secret" transcript_.transcript-hash MASTER-SECRET-SIZE_
+        master = tls12-prf aead pre-master "extended master secret" transcript.transcript-hash MASTER-SECRET-SIZE_
       else:
-        master = tls12-prf aead pre-master "master secret" (client-random_ + sh.random) MASTER-SECRET-SIZE_
+        master = tls12-prf aead pre-master "master secret" (client-random + sh.random) MASTER-SECRET-SIZE_
 
       if client-scheme:
         // RFC 5246 Section 7.4.8: the signature covers all handshake messages
         // so far, which is what the running transcript hash contains.
-        signature := config_.client-certificate.sign-tls12 client-scheme transcript_.transcript-hash
+        signature := config_.client-certificate.sign-tls12 client-scheme transcript.transcript-hash
         cv-body := ByteArray 4 + signature.size
         BIG-ENDIAN.put-uint16 cv-body 0 client-scheme
         BIG-ENDIAN.put-uint16 cv-body 2 signature.size
@@ -414,7 +403,7 @@ class Tls12ClientHandshake_:
 
       key-size := aead.key-size
       iv-size := suite_.fixed-iv-size
-      key-block = tls12-prf aead master "key expansion" (sh.random + client-random_) (2 * key-size + 2 * iv-size)
+      key-block = tls12-prf aead master "key expansion" (sh.random + client-random) (2 * key-size + 2 * iv-size)
       client-keys := TrafficKeys
           --key=key-block[0..key-size].copy
           --iv=key-block[2 * key-size..2 * key-size + iv-size].copy
@@ -422,10 +411,10 @@ class Tls12ClientHandshake_:
           --key=key-block[key-size..2 * key-size].copy
           --iv=key-block[2 * key-size + iv-size..2 * key-size + 2 * iv-size].copy
 
-      client-verify := tls12-prf aead master "client finished" transcript_.transcript-hash VERIFY-DATA-SIZE_
+      client-verify := tls12-prf aead master "client finished" transcript.transcript-hash VERIFY-DATA-SIZE_
       client-finished := build-finished client-verify
-      transcript_.add-transcript client-finished
-      expected-server-verify := tls12-prf aead master "server finished" transcript_.transcript-hash VERIFY-DATA-SIZE_
+      transcript.add-transcript client-finished
+      expected-server-verify := tls12-prf aead master "server finished" transcript.transcript-hash VERIFY-DATA-SIZE_
 
       record-writer_.write-change-cipher-spec
       record-writer_.set-tls12-write-keys client-keys --explicit-nonce-size=suite_.explicit-nonce-size
@@ -442,7 +431,7 @@ class Tls12ClientHandshake_:
       skip-trailing-hello-requests_ fin-reader
       if not constant-time-equals server-verify expected-server-verify:
         throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "Server Finished verify_data mismatch")
-      transcript_.drop-transcript
+      transcript.drop-transcript
     finally:
       if own-eph: own-eph.private-key.der.fill 0
       if pre-master: pre-master.fill 0
@@ -454,11 +443,11 @@ class Tls12ClientHandshake_:
         --tls12-suite=suite_
         --record-reader=record-reader_
         --record-writer=record-writer_
-        --key-schedule=transcript_
+        --key-schedule=transcript
         --read-secret=(ByteArray 0)
         --write-secret=(ByteArray 0)
         --alpn-protocol=sh.alpn-protocol
-        --server-name=(server-name_.is-empty ? null : server-name_)
+        --server-name=(server-name.is-empty ? null : server-name)
         --session-resumed=false
         --is-client=true
 
@@ -469,7 +458,7 @@ class Tls12ClientHandshake_:
     second copy of the client's certificates.
   */
   write-handshake-message_ message/ByteArray -> none:
-    transcript_.add-transcript message
+    transcript.add-transcript message
     record-writer_.write-plaintext-handshake message
 
   /**
@@ -483,7 +472,7 @@ class Tls12ClientHandshake_:
   read-and-verify-certificates_ end-offset/int -> ByteArray:
     certs-der := parse-certificate-body_ end-offset
     leaf-spki := verify-certificate-chain certs-der
-        --server-name=server-name_
+        --server-name=server-name
         --trust-roots=config_.trust-roots
         --spki-pins=config_.spki-pins
         --verify-time=config_.verify-time

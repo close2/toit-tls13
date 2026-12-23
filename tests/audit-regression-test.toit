@@ -816,18 +816,19 @@ test-t9-tickets-and-config-validation -> none:
   task:: s-cookie-latch.set (catch: s-cookie.handshake)
 
   eph := generate-ecdh-key-pair GROUP-SECP384R1
-  ch-cookie := build-client-hello
-      --random=(crypto.random --size=32)
-      --legacy-session-id=(crypto.random --size=32)
-      --cipher-suites=[TLS-AES-256-GCM-SHA384]
-      --server-name="a.test"
-      --alpn-protocols=["http/1.1"]
-      --supported-groups=[GROUP-SECP384R1]
-      --offered-group=GROUP-SECP384R1
-      --key-share=(encode-ecdh-key-share GROUP-SECP384R1 eph)
-      --signature-algorithms=SUPPORTED-SIGNATURE-SCHEMES
-      --record-size-limit=2048
-      --cookie=#[0x01, 0x02, 0x03]
+  builder := ClientHelloBuilder
+  builder.random = crypto.random --size=32
+  builder.legacy-session-id = crypto.random --size=32
+  builder.cipher-suites = [TLS-AES-256-GCM-SHA384]
+  builder.server-name = "a.test"
+  builder.alpn-protocols = ["http/1.1"]
+  builder.supported-groups = [GROUP-SECP384R1]
+  builder.offered-group = GROUP-SECP384R1
+  builder.key-share = encode-ecdh-key-share GROUP-SECP384R1 eph
+  builder.signature-algorithms = SUPPORTED-SIGNATURE-SCHEMES
+  builder.record-size-limit = 2048
+  builder.cookie = #[0x01, 0x02, 0x03]
+  ch-cookie := builder.build
   rw := RecordWriter (cookie-pair[0] as TestSocket).out TLS-AES-256-GCM-SHA384
   rw.write-plaintext-handshake ch-cookie.bytes
   s-err := s-cookie-latch.get
@@ -976,17 +977,18 @@ test-r1-deferred-key-update -> none:
   c-rr := RecordReader c-raw.in suite
   c-rw := RecordWriter c-raw.out suite
   eph := generate-ecdh-key-pair GROUP-SECP384R1
-  ch := build-client-hello
-      --random=(crypto.random --size=32)
-      --legacy-session-id=(crypto.random --size=32)
-      --cipher-suites=[suite]
-      --server-name="test.local"
-      --alpn-protocols=[]
-      --supported-groups=[GROUP-SECP384R1]
-      --offered-group=GROUP-SECP384R1
-      --key-share=(encode-ecdh-key-share GROUP-SECP384R1 eph)
-      --signature-algorithms=SUPPORTED-SIGNATURE-SCHEMES
-      --record-size-limit=2048
+  builder := ClientHelloBuilder
+  builder.random = crypto.random --size=32
+  builder.legacy-session-id = crypto.random --size=32
+  builder.cipher-suites = [suite]
+  builder.server-name = "test.local"
+  builder.alpn-protocols = []
+  builder.supported-groups = [GROUP-SECP384R1]
+  builder.offered-group = GROUP-SECP384R1
+  builder.key-share = encode-ecdh-key-share GROUP-SECP384R1 eph
+  builder.signature-algorithms = SUPPORTED-SIGNATURE-SCHEMES
+  builder.record-size-limit = 2048
+  ch := builder.build
   ks.add-transcript ch.bytes
   c-rw.write-plaintext-handshake ch.bytes
   c-rr.allow-ccs = true
