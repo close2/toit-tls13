@@ -265,23 +265,24 @@ class ClientHandshake_:
             if not offered-signature-algorithms.contains it: offered-signature-algorithms.add it
         initial-group := offered-group
 
-        ch1 := build-client-hello
-            --random=client-random
-            --legacy-session-id=legacy-session-id
-            --cipher-suites=config.cipher-suites
-            --server-name=sni-host
-            --alpn-protocols=config.alpn-protocols
-            --supported-groups=config.preferred-groups
-            --offered-group=offered-group
-            --key-share=(encode-ecdh-key-share offered-group eph)
-            --signature-algorithms=offered-signature-algorithms
-            --signature-algorithms-cert=SUPPORTED-CERTIFICATE-SIGNATURE-SCHEMES
-            --record-size-limit=config.record-size-limit
-            --max-fragment-length=mfl-code
-            --psk-identity=(offered-ticket ? offered-ticket.ticket : null)
-            --obfuscated-ticket-age=(offered-ticket ? offered-ticket.obfuscated-ticket-age : 0)
-            --psk-binder-len=(offered-ticket ? offered-ticket.suite.hash-size : 0)
-            --tls12-cipher-suite-ids=tls12-suite-ids
+        hello1 := ClientHelloBuilder
+        hello1.random = client-random
+        hello1.legacy-session-id = legacy-session-id
+        hello1.cipher-suites = config.cipher-suites
+        hello1.server-name = sni-host
+        hello1.alpn-protocols = config.alpn-protocols
+        hello1.supported-groups = config.preferred-groups
+        hello1.offered-group = offered-group
+        hello1.key-share = encode-ecdh-key-share offered-group eph
+        hello1.signature-algorithms = offered-signature-algorithms
+        hello1.signature-algorithms-cert = SUPPORTED-CERTIFICATE-SIGNATURE-SCHEMES
+        hello1.record-size-limit = config.record-size-limit
+        hello1.max-fragment-length = mfl-code
+        hello1.psk-identity = offered-ticket ? offered-ticket.ticket : null
+        hello1.obfuscated-ticket-age = offered-ticket ? offered-ticket.obfuscated-ticket-age : 0
+        hello1.psk-binder-len = offered-ticket ? offered-ticket.suite.hash-size : 0
+        hello1.tls12-cipher-suite-ids = tls12-suite-ids
+        ch1 := hello1.build
 
         if offered-ticket:
           ks-psk := KeySchedule offered-ticket.suite
@@ -334,18 +335,17 @@ class ClientHandshake_:
           key-schedule.add-transcript sh1-transcript.bytes
           record-reader.set-suite tls12-suite.aead
           record-writer.set-suite tls12-suite.aead
-          return tls12.continue-client-handshake_
-              --config=config
-              --server-name=server-name
-              --server-hello=sh
-              --offered-session-id=legacy-session-id
-              --client-random=client-random
+          handshake := tls12.start-client-handshake_ config sh
               --hs-reader=hs-reader1
               --record-reader=record-reader
               --record-writer=record-writer
-              --transcript=key-schedule
-              --key-share-group=initial-group
-              --key-share=eph
+          handshake.server-name = server-name
+          handshake.offered-session-id = legacy-session-id
+          handshake.client-random = client-random
+          handshake.transcript = key-schedule
+          handshake.key-share-group = initial-group
+          handshake.key-share = eph
+          return handshake.run
 
         record-reader.ignore-warning-alerts = false
         if hs-reader1.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
@@ -394,24 +394,25 @@ class ClientHandshake_:
             early-secret.fill 0
             early-secret = null
 
-          ch2 := build-client-hello
-              --random=client-random
-              --legacy-session-id=legacy-session-id
-              --cipher-suites=config.cipher-suites
-              --server-name=sni-host
-              --alpn-protocols=config.alpn-protocols
-              --supported-groups=config.preferred-groups
-              --offered-group=offered-group
-              --key-share=(encode-ecdh-key-share offered-group eph)
-              --signature-algorithms=offered-signature-algorithms
-              --signature-algorithms-cert=SUPPORTED-CERTIFICATE-SIGNATURE-SCHEMES
-              --record-size-limit=config.record-size-limit
-              --max-fragment-length=mfl-code
-              --cookie=sh.cookie
-              --psk-identity=(reoffer-ticket ? reoffer-ticket.ticket : null)
-              --obfuscated-ticket-age=(reoffer-ticket ? reoffer-ticket.obfuscated-ticket-age : 0)
-              --psk-binder-len=(reoffer-ticket ? suite.hash-size : 0)
-              --tls12-cipher-suite-ids=tls12-suite-ids
+          hello2 := ClientHelloBuilder
+          hello2.random = client-random
+          hello2.legacy-session-id = legacy-session-id
+          hello2.cipher-suites = config.cipher-suites
+          hello2.server-name = sni-host
+          hello2.alpn-protocols = config.alpn-protocols
+          hello2.supported-groups = config.preferred-groups
+          hello2.offered-group = offered-group
+          hello2.key-share = encode-ecdh-key-share offered-group eph
+          hello2.signature-algorithms = offered-signature-algorithms
+          hello2.signature-algorithms-cert = SUPPORTED-CERTIFICATE-SIGNATURE-SCHEMES
+          hello2.record-size-limit = config.record-size-limit
+          hello2.max-fragment-length = mfl-code
+          hello2.cookie = sh.cookie
+          hello2.psk-identity = reoffer-ticket ? reoffer-ticket.ticket : null
+          hello2.obfuscated-ticket-age = reoffer-ticket ? reoffer-ticket.obfuscated-ticket-age : 0
+          hello2.psk-binder-len = reoffer-ticket ? suite.hash-size : 0
+          hello2.tls12-cipher-suite-ids = tls12-suite-ids
+          ch2 := hello2.build
 
           if reoffer-ticket:
             binder-key := key-schedule.derive-binder-key early-secret --external=false

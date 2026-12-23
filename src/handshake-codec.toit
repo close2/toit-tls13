@@ -738,143 +738,154 @@ class BuiltClientHello:
 
   constructor .bytes .psk-truncation-end=null:
 
-/** Builds a TLS 1.3 `ClientHello` message. If $psk-identity is provided, `pre_shared_key` is encoded last with a zero binder placeholder. */
-build-client-hello
-    --random/ByteArray
-    --legacy-session-id/ByteArray
-    --cipher-suites/List
-    --server-name/string?
-    --alpn-protocols/List
-    --supported-groups/List
-    --offered-group/int
-    --key-share/ByteArray
-    --signature-algorithms/List
-    --signature-algorithms-cert/List?=null
-    --record-size-limit/int?
-    --max-fragment-length/int?=null
-    --cookie/ByteArray?=null
-    --psk-identity/ByteArray?=null
-    --obfuscated-ticket-age/int=0
-    --psk-binder-len/int=0
-    --tls12-cipher-suite-ids/List?=null -> BuiltClientHello:
-  // A non-null $tls12-cipher-suite-ids also offers TLS 1.2 with these suites.
-  offer-tls12 := tls12-cipher-suite-ids != null
-  exts := io.Buffer
+/**
+Builder for a TLS 1.3 `ClientHello` message.
 
-  // server_name (omitted if empty).
-  if server-name and not server-name.is-empty:
-    name-bytes := server-name.to-byte-array
-    sni := ByteArray (5 + name-bytes.size)
-    BIG-ENDIAN.put-uint16 sni 0 (3 + name-bytes.size)
-    sni[2] = 0x00  // host_name
-    BIG-ENDIAN.put-uint16 sni 3 name-bytes.size
-    sni.replace 5 name-bytes
-    exts.write (encode-extension_ EXT-SERVER-NAME sni)
+The values are fields, and not arguments, on purpose: the compiler analyzes
+  a method separately for each combination of its argument types. With this
+  many optional values there would be tens of thousands of combinations.
 
-  // supported_versions (0x0304, and 0x0303 if TLS 1.2 is offered).
-  if offer-tls12:
-    exts.write (encode-extension_ EXT-SUPPORTED-VERSIONS #[4, 0x03, 0x04, 0x03, 0x03])
-  else:
-    exts.write (encode-extension_ EXT-SUPPORTED-VERSIONS #[2, 0x03, 0x04])
+If $psk-identity is set, `pre_shared_key` is encoded last with a zero binder
+  placeholder. If $tls12-cipher-suite-ids is set, then TLS 1.2 is offered as
+  well, with these suites.
+*/
+class ClientHelloBuilder:
+  random/ByteArray := #[]
+  legacy-session-id/ByteArray := #[]
+  cipher-suites/List := []
+  server-name/string? := null
+  alpn-protocols/List := []
+  supported-groups/List := []
+  offered-group/int := 0
+  key-share/ByteArray := #[]
+  signature-algorithms/List := []
+  signature-algorithms-cert/List? := null
+  record-size-limit/int? := null
+  max-fragment-length/int? := null
+  cookie/ByteArray? := null
+  psk-identity/ByteArray? := null
+  obfuscated-ticket-age/int := 0
+  psk-binder-len/int := 0
+  tls12-cipher-suite-ids/List? := null
 
-  if offer-tls12:
-    // ec_point_formats: uncompressed only (RFC 8422 Section 5.1.2).
-    exts.write (encode-extension_ EXT-EC-POINT-FORMATS #[1, 0])
-    // extended_master_secret (RFC 7627).
-    exts.write (encode-extension_ EXT-EXTENDED-MASTER-SECRET #[])
-    // renegotiation_info with an empty renegotiated_connection (RFC 5746).
-    exts.write (encode-extension_ EXT-RENEGOTIATION-INFO #[0])
+  build -> BuiltClientHello:
+    offer-tls12 := tls12-cipher-suite-ids != null
+    exts := io.Buffer
 
-  // supported_groups.
-  groups-buf := ByteArray (2 + supported-groups.size * 2)
-  BIG-ENDIAN.put-uint16 groups-buf 0 (supported-groups.size * 2)
-  supported-groups.size.repeat:
-    BIG-ENDIAN.put-uint16 groups-buf (2 + it * 2) (supported-groups[it] as int)
-  exts.write (encode-extension_ EXT-SUPPORTED-GROUPS groups-buf)
+    // server_name (omitted if empty).
+    if server-name and not server-name.is-empty:
+      name-bytes := server-name.to-byte-array
+      sni := ByteArray (5 + name-bytes.size)
+      BIG-ENDIAN.put-uint16 sni 0 (3 + name-bytes.size)
+      sni[2] = 0x00  // host_name
+      BIG-ENDIAN.put-uint16 sni 3 name-bytes.size
+      sni.replace 5 name-bytes
+      exts.write (encode-extension_ EXT-SERVER-NAME sni)
 
-  // signature_algorithms and (if it differs) signature_algorithms_cert.
-  exts.write (encode-extension_ EXT-SIGNATURE-ALGORITHMS (encode-uint16-list_ signature-algorithms))
-  if signature-algorithms-cert and signature-algorithms-cert != signature-algorithms:
-    exts.write (encode-extension_ EXT-SIGNATURE-ALGORITHMS-CERT (encode-uint16-list_ signature-algorithms-cert))
+    // supported_versions (0x0304, and 0x0303 if TLS 1.2 is offered).
+    if offer-tls12:
+      exts.write (encode-extension_ EXT-SUPPORTED-VERSIONS #[4, 0x03, 0x04, 0x03, 0x03])
+    else:
+      exts.write (encode-extension_ EXT-SUPPORTED-VERSIONS #[2, 0x03, 0x04])
 
-  // alpn.
-  if not alpn-protocols.is-empty:
-    alpn-list := io.Buffer
-    alpn-protocols.do: | proto |
-      pb := (proto as string).to-byte-array
-      alpn-list.write-byte pb.size
-      alpn-list.write pb
-    alpn-items := alpn-list.bytes
-    alpn-payload := ByteArray (2 + alpn-items.size)
-    BIG-ENDIAN.put-uint16 alpn-payload 0 alpn-items.size
-    alpn-payload.replace 2 alpn-items
-    exts.write (encode-extension_ EXT-ALPN alpn-payload)
+    if offer-tls12:
+      // ec_point_formats: uncompressed only (RFC 8422 Section 5.1.2).
+      exts.write (encode-extension_ EXT-EC-POINT-FORMATS #[1, 0])
+      // extended_master_secret (RFC 7627).
+      exts.write (encode-extension_ EXT-EXTENDED-MASTER-SECRET #[])
+      // renegotiation_info with an empty renegotiated_connection (RFC 5746).
+      exts.write (encode-extension_ EXT-RENEGOTIATION-INFO #[0])
 
-  // record_size_limit (RFC 8449).
-  if record-size-limit:
-    rsl := ByteArray 2
-    BIG-ENDIAN.put-uint16 rsl 0 record-size-limit
-    exts.write (encode-extension_ EXT-RECORD-SIZE-LIMIT rsl)
+    // supported_groups.
+    groups-buf := ByteArray (2 + supported-groups.size * 2)
+    BIG-ENDIAN.put-uint16 groups-buf 0 (supported-groups.size * 2)
+    supported-groups.size.repeat:
+      BIG-ENDIAN.put-uint16 groups-buf (2 + it * 2) (supported-groups[it] as int)
+    exts.write (encode-extension_ EXT-SUPPORTED-GROUPS groups-buf)
 
-  // max_fragment_length (RFC 6066) for peers that ignore record_size_limit.
-  if max-fragment-length:
-    exts.write (encode-extension_ EXT-MAX-FRAGMENT-LENGTH #[max-fragment-length])
+    // signature_algorithms and (if it differs) signature_algorithms_cert.
+    exts.write (encode-extension_ EXT-SIGNATURE-ALGORITHMS (encode-uint16-list_ signature-algorithms))
+    if signature-algorithms-cert and signature-algorithms-cert != signature-algorithms:
+      exts.write (encode-extension_ EXT-SIGNATURE-ALGORITHMS-CERT (encode-uint16-list_ signature-algorithms-cert))
 
-  // cookie (RFC 8446 Section 4.2.2, echoed after HelloRetryRequest).
-  if cookie:
-    ck := ByteArray (2 + cookie.size)
-    BIG-ENDIAN.put-uint16 ck 0 cookie.size
-    ck.replace 2 cookie
-    exts.write (encode-extension_ EXT-COOKIE ck)
+    // alpn.
+    if not alpn-protocols.is-empty:
+      alpn-list := io.Buffer
+      alpn-protocols.do: | proto |
+        pb := (proto as string).to-byte-array
+        alpn-list.write-byte pb.size
+        alpn-list.write pb
+      alpn-items := alpn-list.bytes
+      alpn-payload := ByteArray (2 + alpn-items.size)
+      BIG-ENDIAN.put-uint16 alpn-payload 0 alpn-items.size
+      alpn-payload.replace 2 alpn-items
+      exts.write (encode-extension_ EXT-ALPN alpn-payload)
 
-  // key_share.
-  ks-len := 4 + key-share.size
-  ks-payload := ByteArray (2 + ks-len)
-  BIG-ENDIAN.put-uint16 ks-payload 0 ks-len
-  BIG-ENDIAN.put-uint16 ks-payload 2 offered-group
-  BIG-ENDIAN.put-uint16 ks-payload 4 key-share.size
-  ks-payload.replace 6 key-share
-  exts.write (encode-extension_ EXT-KEY-SHARE ks-payload)
+    // record_size_limit (RFC 8449).
+    if record-size-limit:
+      rsl := ByteArray 2
+      BIG-ENDIAN.put-uint16 rsl 0 record-size-limit
+      exts.write (encode-extension_ EXT-RECORD-SIZE-LIMIT rsl)
 
-  // psk_key_exchange_modes (always advertised so servers may issue NewSessionTicket).
-  exts.write (encode-extension_ EXT-PSK-KEY-EXCHANGE-MODES #[1, PSK-DHE-KE])
+    // max_fragment_length (RFC 6066) for peers that ignore record_size_limit.
+    if max-fragment-length:
+      exts.write (encode-extension_ EXT-MAX-FRAGMENT-LENGTH #[max-fragment-length])
 
-  // pre_shared_key (MUST be the LAST extension).
-  psk-trunc-end/int? := null
-  if psk-identity:
-    id-entry-len := 2 + psk-identity.size + 4
-    binders-len := 1 + psk-binder-len
-    psk-payload := ByteArray (2 + id-entry-len + 2 + binders-len)
-    BIG-ENDIAN.put-uint16 psk-payload 0 id-entry-len
-    BIG-ENDIAN.put-uint16 psk-payload 2 psk-identity.size
-    psk-payload.replace 4 psk-identity
-    BIG-ENDIAN.put-uint32 psk-payload (4 + psk-identity.size) obfuscated-ticket-age
-    binders-offset := 2 + id-entry-len
-    BIG-ENDIAN.put-uint16 psk-payload binders-offset binders-len
-    psk-payload[binders-offset + 2] = psk-binder-len
-    exts.write (encode-extension_ EXT-PRE-SHARED-KEY psk-payload)
+    // cookie (RFC 8446 Section 4.2.2, echoed after HelloRetryRequest).
+    if cookie:
+      ck := ByteArray (2 + cookie.size)
+      BIG-ENDIAN.put-uint16 ck 0 cookie.size
+      ck.replace 2 cookie
+      exts.write (encode-extension_ EXT-COOKIE ck)
 
-  exts-bytes := exts.bytes
-  body := io.Buffer
-  body.big-endian.write-uint16 TLS-VERSION-12
-  body.write random
-  body.write-byte legacy-session-id.size
-  body.write legacy-session-id
-  tls12-count := offer-tls12 ? tls12-cipher-suite-ids.size : 0
-  body.big-endian.write-uint16 ((cipher-suites.size + tls12-count) * 2)
-  cipher-suites.do:
-    body.big-endian.write-uint16 (it as CipherSuite).id
-  if offer-tls12:
-    tls12-cipher-suite-ids.do:
-      body.big-endian.write-uint16 (it as int)
-  body.write #[1, 0]  // legacy_compression_methods = [0]
-  body.big-endian.write-uint16 exts-bytes.size
-  body.write exts-bytes
+    // key_share.
+    ks-len := 4 + key-share.size
+    ks-payload := ByteArray (2 + ks-len)
+    BIG-ENDIAN.put-uint16 ks-payload 0 ks-len
+    BIG-ENDIAN.put-uint16 ks-payload 2 offered-group
+    BIG-ENDIAN.put-uint16 ks-payload 4 key-share.size
+    ks-payload.replace 6 key-share
+    exts.write (encode-extension_ EXT-KEY-SHARE ks-payload)
 
-  msg := encode-handshake-message HS-CLIENT-HELLO body.bytes
-  if psk-identity:
-    psk-trunc-end = msg.size - (2 + 1 + psk-binder-len)
-  return BuiltClientHello msg psk-trunc-end
+    // psk_key_exchange_modes (always advertised so servers may issue NewSessionTicket).
+    exts.write (encode-extension_ EXT-PSK-KEY-EXCHANGE-MODES #[1, PSK-DHE-KE])
+
+    // pre_shared_key (MUST be the LAST extension).
+    psk-trunc-end/int? := null
+    if psk-identity:
+      id-entry-len := 2 + psk-identity.size + 4
+      binders-len := 1 + psk-binder-len
+      psk-payload := ByteArray (2 + id-entry-len + 2 + binders-len)
+      BIG-ENDIAN.put-uint16 psk-payload 0 id-entry-len
+      BIG-ENDIAN.put-uint16 psk-payload 2 psk-identity.size
+      psk-payload.replace 4 psk-identity
+      BIG-ENDIAN.put-uint32 psk-payload (4 + psk-identity.size) obfuscated-ticket-age
+      binders-offset := 2 + id-entry-len
+      BIG-ENDIAN.put-uint16 psk-payload binders-offset binders-len
+      psk-payload[binders-offset + 2] = psk-binder-len
+      exts.write (encode-extension_ EXT-PRE-SHARED-KEY psk-payload)
+
+    exts-bytes := exts.bytes
+    body := io.Buffer
+    body.big-endian.write-uint16 TLS-VERSION-12
+    body.write random
+    body.write-byte legacy-session-id.size
+    body.write legacy-session-id
+    tls12-count := offer-tls12 ? tls12-cipher-suite-ids.size : 0
+    body.big-endian.write-uint16 ((cipher-suites.size + tls12-count) * 2)
+    cipher-suites.do:
+      body.big-endian.write-uint16 (it as CipherSuite).id
+    if offer-tls12:
+      tls12-cipher-suite-ids.do:
+        body.big-endian.write-uint16 (it as int)
+    body.write #[1, 0]  // legacy_compression_methods = [0]
+    body.big-endian.write-uint16 exts-bytes.size
+    body.write exts-bytes
+
+    msg := encode-handshake-message HS-CLIENT-HELLO body.bytes
+    if psk-identity:
+      psk-trunc-end = msg.size - (2 + 1 + psk-binder-len)
+    return BuiltClientHello msg psk-trunc-end
 
 encode-uint16-list_ values/List -> ByteArray:
   out := ByteArray (2 + values.size * 2)
