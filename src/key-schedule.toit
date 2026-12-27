@@ -123,10 +123,19 @@ class TranscriptCollector_:
   Returns the hasher for $hash-size and releases all other candidate hashers.
   */
   take-hasher hash-size/int -> crypto.Checksum:
-    hasher := hashers_[hash-size]
-    hashers_.remove hash-size
+    hasher := remove-hasher hash-size
     close
     return hasher
+
+  /** Returns the hasher for $hash-size. The other ones continue. */
+  remove-hasher hash-size/int -> crypto.Checksum:
+    hasher := hashers_[hash-size]
+    hashers_.remove hash-size
+    return hasher
+
+  /** The sizes of the hashes that haven't been taken or released yet. */
+  hash-sizes -> List:
+    return hashers_.keys
 
   /** Releases all hashers that were not taken. */
   close -> none:

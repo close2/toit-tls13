@@ -272,6 +272,9 @@ class Tls12ClientHandshake_:
   client-random/ByteArray := #[]
   // Must contain the `ClientHello` and the `ServerHello`.
   transcript/KeySchedule? := null
+  // The same transcript with the hashes that the cipher suite doesn't use. Only
+  // needed for the signature of the client, and empty without a client certificate.
+  other-transcripts/TranscriptCollector_? := null
   key-share-group/int := 0
   key-share/EcKeyPair? := null
 
@@ -310,7 +313,9 @@ class Tls12ClientHandshake_:
 
     apply-record-limits_
 
-    hs-reader_.set-transcript-sink (:: | b from to | transcript.add-transcript b from to)
+    hs-reader_.set-transcript-sink (:: | b from to |
+      transcript.add-transcript b from to
+      other-transcripts.add b from to)
 
     // Server Certificate.
     cert-hdr := read-header_ hs-reader_
@@ -348,12 +353,18 @@ class Tls12ClientHandshake_:
     next := read-header_ hs-reader_ --max-len=MAX-CERTIFICATE-REQUEST-SIZE_
     certificate-requested := false
     client-scheme/int? := null
+    // The hash size of $client-scheme, if it isn't the one of the cipher suite.
+    other-hash-size/int? := null
     if next.msg-type == HS-CERTIFICATE-REQUEST:
       accepted := parse-certificate-request_ next.end-offset
       certificate-requested = true
       client-certificate := config_.client-certificate
       if client-certificate:
         client-scheme = client-certificate.select-tls12-scheme accepted --hash-bits=(aead.hash-size * 8)
+        other-transcripts.hash-sizes.do: | size/int |
+          if not client-scheme:
+            client-scheme = client-certificate.select-tls12-scheme accepted --hash-bits=(size * 8)
+            if client-scheme: other-hash-size = size
       next = read-header_ hs-reader_ --max-len=0
     if next.msg-type != HS-SERVER-HELLO-DONE:
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected ServerHelloDone, got $next.msg-type")
@@ -361,6 +372,7 @@ class Tls12ClientHandshake_:
       throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Non-empty ServerHelloDone")
     hs-reader_.sync-transcript
     skip-trailing-hello-requests_ hs-reader_
+    if not other-hash-size: other-transcripts.close
 
     eph/EcKeyPair := key-share
     own-eph/EcKeyPair? := null
@@ -393,8 +405,11 @@ class Tls12ClientHandshake_:
 
       if client-scheme:
         // RFC 5246 Section 7.4.8: the signature covers all handshake messages
-        // so far, which is what the running transcript hash contains.
-        signature := config_.client-certificate.sign-tls12 client-scheme transcript.transcript-hash
+        // so far, which is what the running transcript hashes contain.
+        digest := other-hash-size
+            ? (other-transcripts.take-hasher other-hash-size).get
+            : transcript.transcript-hash
+        signature := config_.client-certificate.sign-tls12 client-scheme digest
         cv-body := ByteArray 4 + signature.size
         BIG-ENDIAN.put-uint16 cv-body 0 client-scheme
         BIG-ENDIAN.put-uint16 cv-body 2 signature.size
@@ -459,6 +474,7 @@ class Tls12ClientHandshake_:
   */
   write-handshake-message_ message/ByteArray -> none:
     transcript.add-transcript message
+    other-transcripts.add message 0 message.size
     record-writer_.write-plaintext-handshake message
 
   /**

@@ -27,7 +27,7 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
   - Cipher suites: `TLS_ECDHE_{ECDSA,RSA}_WITH_AES_128_GCM_SHA256`, `..._AES_256_GCM_SHA384`, and `..._CHACHA20_POLY1305_SHA256`. No CBC, RC4, or NULL ciphers.
   - `ServerKeyExchange` signatures: ECDSA, RSA-PSS, and RSA PKCS#1 v1.5 (SHA-256/384/512).
   - Extended master secret (RFC 7627) when the server supports it (`--require-extended-master-secret` to insist), secure renegotiation indication (RFC 5746); renegotiation itself is refused and `HelloRequest` is ignored.
-  - Same certificate validation, `record_size_limit`/`max_fragment_length`, and ALPN as TLS 1.3. Client certificates as in TLS 1.3; the signature must use the hash of the cipher suite (SHA-256, or SHA-384 for the AES-256 suites). No session resumption.
+  - Same certificate validation, `record_size_limit`/`max_fragment_length`, and ALPN as TLS 1.3. Client certificates as in TLS 1.3; the signature uses the hash of the cipher suite if the server accepts it, and otherwise another hash of the offered cipher suites (SHA-256 and SHA-384 by default). No session resumption.
   - `Socket.protocol-version` and `Socket.tls12-cipher-suite` report what was negotiated.
   - `ClientConfig --no-tls12` restricts a client to TLS 1.3 and lets the compiler drop the TLS 1.2 code (about 12.7 KB of a 32-bit image).
 - **Stateless server session resumption:** AES-256-GCM `NewSessionTicket` (`psk_dhe_ke`) bound to SNI and ALPN with zero per-session server RAM.

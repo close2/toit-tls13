@@ -331,8 +331,15 @@ class ClientHandshake_:
           if early-secret:
             early-secret.fill 0
             early-secret = null
-          key-schedule = KeySchedule.from-hasher tls12-suite.aead (collector.take-hasher tls12-suite.aead.hash-size)
-          key-schedule.add-transcript sh1-transcript.bytes
+          // The client's signature may need a different hash than the rest of the
+          // handshake. That is only known once the server asks for a certificate.
+          hasher := config.client-certificate
+              ? collector.remove-hasher tls12-suite.aead.hash-size
+              : collector.take-hasher tls12-suite.aead.hash-size
+          key-schedule = KeySchedule.from-hasher tls12-suite.aead hasher
+          sh1-bytes := sh1-transcript.bytes
+          key-schedule.add-transcript sh1-bytes
+          collector.add sh1-bytes 0 sh1-bytes.size
           record-reader.set-suite tls12-suite.aead
           record-writer.set-suite tls12-suite.aead
           handshake := tls12.start-client-handshake_ config sh
@@ -343,6 +350,7 @@ class ClientHandshake_:
           handshake.offered-session-id = legacy-session-id
           handshake.client-random = client-random
           handshake.transcript = key-schedule
+          handshake.other-transcripts = collector
           handshake.key-share-group = initial-group
           handshake.key-share = eph
           return handshake.run
