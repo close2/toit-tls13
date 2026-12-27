@@ -11,6 +11,8 @@ import ..src.certificate show CERTIFICATE-VERIFY-PAD
 import ..src.client show ClientConfig
 import ..src.client-certificate
 import ..src.constants
+import ..src.der show DerReader
+import ..src.rsa-pss show rsa-private-key-matches-spki sign-rsa-pss verify-rsa-pss
 
 import .test-helpers
 
@@ -19,6 +21,7 @@ main:
   test-ecdsa EcKey.CURVE-SECP384R1 SIGNATURE-ECDSA-SECP384R1-SHA384 384
   test-ecdsa EcKey.CURVE-SECP521R1 SIGNATURE-ECDSA-SECP521R1-SHA512 512
   test-validation
+  test-rsa-key-check
   print "client-certificate-test: ALL PASSED"
 
 test-ecdsa curve/string scheme/int hash-bits/int -> none:
@@ -84,6 +87,31 @@ test-validation -> none:
   client := ClientCertificate --certificates=[cert] --private-key=kp.private-key
   expect-identical client (ClientConfig --client-certificate=client).client-certificate
   expect-null (ClientConfig).client-certificate
+
+/** A key with wrong CRT parameters is rejected when it is loaded, and not by each handshake. */
+test-rsa-key-check -> none:
+  rsa := RsaKey.generate --bits=2048
+  private := rsa.private-key.der
+  public := rsa.public-key.der
+  expect (rsa-private-key-matches-spki private public)
+  expect-not (rsa-private-key-matches-spki private (RsaKey.generate --bits=2048).public-key.der)
+
+  5.repeat:
+    message := #[1, 2, 3, it]
+    signature := sign-rsa-pss private message --hash-bits=256
+    expect (verify-rsa-pss public message signature --hash-bits=256)
+
+  reader := (DerReader private).read-child 0x30
+  // version, n, e, d, p, q, d mod (p - 1), d mod (q - 1), q^-1 mod p.
+  fields := List 9: reader.read-integer-bytes
+  for i := 4; i < 9; i++:
+    bad := fields.copy
+    bad[i] = fields[i].copy
+    bad[i][bad[i].size - 1] ^= 2
+    bad-der := der-seq
+        bad.map: | bytes/ByteArray |
+          der-tlv 0x02 ((bytes[0] & 0x80) != 0 ? #[0] + bytes : bytes)
+    expect-throw "RSA_SIGNATURE_CHECK_FAILED": rsa-private-key-matches-spki bad-der public
 
 sha-256_ data/ByteArray -> ByteArray:
   hasher := Sha256
