@@ -420,6 +420,10 @@ class RsaPrivateKey_:
   Like mbedTLS, this blinds both the base and the exponents against timing
     side channels, and checks the result with the public key before
     returning it, so that a fault never leaks the key.
+
+  With a random `r`, the base is blinded as `b = m * r^e`. Then
+    `b^(d - 1) * (m * r^(e - 1)) = m^d * r^(e * d - 1) = m^d`, which avoids the
+    expensive inverse of `r`.
   */
   sign-raw m-bytes/ByteArray -> ByteArray:
     n := bn_ modulus
@@ -428,19 +432,16 @@ class RsaPrivateKey_:
     q-bn := bn_ q
     m := bn_ m-bytes
 
-    // Base blinding: sign m * r^e, then multiply the result by r^-1.
     r := (bn_ (crypto.random --size=modulus.size)) % n
-    if r == 0: r = bn_ #[2]
-    blinded := (m * (bignum.mod-exp r e n)) % n
-    // r^-1 mod p is r^(p-2) mod p (Fermat), likewise for q.
-    r-inv := crt_ (bignum.mod-exp (r % p-bn) (p-bn - 2) p-bn) (bignum.mod-exp (r % q-bn) (q-bn - 2) q-bn)
+    factor := (m * (bignum.mod-exp r (e - 1) n)) % n
+    blinded := (factor * r) % n
 
-    // Exponent blinding: d_p + k * (p - 1) gives the same result mod p.
-    dp-blinded := (bn_ dp) + (bn_ (crypto.random --size=8)) * (p-bn - 1)
-    dq-blinded := (bn_ dq) + (bn_ (crypto.random --size=8)) * (q-bn - 1)
+    // Exponent blinding: d_p - 1 + k * (p - 1) gives the same result mod p.
+    dp-blinded := (bn_ dp) - 1 + (bn_ (crypto.random --size=8)) * (p-bn - 1)
+    dq-blinded := (bn_ dq) - 1 + (bn_ (crypto.random --size=8)) * (q-bn - 1)
     s1 := bignum.mod-exp (blinded % p-bn) dp-blinded p-bn
     s2 := bignum.mod-exp (blinded % q-bn) dq-blinded q-bn
-    s := ((crt_ s1 s2) * r-inv) % n
+    s := ((crt_ s1 s2) * factor) % n
 
     if not (bignum.mod-exp s e n) == m: throw "RSA_SIGNATURE_CHECK_FAILED"
     return bn-to-bytes_ s modulus.size
@@ -456,9 +457,14 @@ class RsaPrivateKey_:
 /**
 Whether the RSA private key $private-key-der belongs to the public key in
   $spki-der.
+
+Also makes a trial signature, and throws if that fails: `RsaKey.parse-private`
+  accepts keys with wrong CRT parameters.
 */
 rsa-private-key-matches-spki private-key-der/ByteArray spki-der/ByteArray -> bool:
   public := RsaPublicKey.from-spki spki-der
   if not public: return false
   private := RsaPrivateKey_.parse private-key-der
-  return private.modulus == public.modulus and private.exponent == public.exponent
+  if private.modulus != public.modulus or private.exponent != public.exponent: return false
+  private.sign-raw #[2]
+  return true

@@ -181,9 +181,10 @@ parse-pem-certificates pem/string -> List:
     throw "INVALID_PEM: no CERTIFICATE blocks found"
   return certs
 
-strip-pem-whitespace_ s/string -> string:
+strip-pem-whitespace_ s/string -> ByteArray:
   out := io.Buffer
-  s.do: | c |
+  s.size.repeat:
+    c := s.at --raw it
     if c != '\n' and c != '\r' and c != ' ' and c != '\t':
       out.write-byte c
-  return out.bytes.to-string
+  return out.bytes

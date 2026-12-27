@@ -887,6 +887,18 @@ class ClientHelloBuilder:
       psk-trunc-end = msg.size - (2 + 1 + psk-binder-len)
     return BuiltClientHello msg psk-trunc-end
 
+/**
+Checks that every entry of $protocols can be encoded as an ALPN protocol name.
+
+Throws `"INVALID_ARGUMENT: ..."` otherwise.
+*/
+validate-alpn-protocols protocols/List -> none:
+  protocols.do: | proto |
+    if proto is not string: throw "INVALID_ARGUMENT: alpn-protocols must contain strings"
+    size := (proto as string).size
+    if size < 1 or size > MAX-ALPN-PROTO-LEN:
+      throw "INVALID_ARGUMENT: ALPN protocol names must be 1..255 bytes"
+
 encode-uint16-list_ values/List -> ByteArray:
   out := ByteArray (2 + values.size * 2)
   BIG-ENDIAN.put-uint16 out 0 (values.size * 2)

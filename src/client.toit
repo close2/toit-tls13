@@ -187,11 +187,7 @@ class ClientConfig:
       throw "INVALID_ARGUMENT: signature-algorithms must not be empty"
     signature-algorithms.do:
       if not SUPPORTED-SIGNATURE-SCHEMES.contains it: throw "INVALID_ARGUMENT: unsupported signature scheme $it"
-    alpn-protocols.do: | proto |
-      if proto is not string: throw "INVALID_ARGUMENT: alpn-protocols must contain strings"
-      size := (proto as string).size
-      if size < 1 or size > MAX-ALPN-PROTO-LEN:
-        throw "INVALID_ARGUMENT: ALPN protocol names must be 1..255 bytes"
+    validate-alpn-protocols alpn-protocols
     validate-spki-pins spki-pins
     if record-size-limit == null or record-size-limit == 0:
       this.record-size-limit = null
@@ -331,8 +327,15 @@ class ClientHandshake_:
           if early-secret:
             early-secret.fill 0
             early-secret = null
-          key-schedule = KeySchedule.from-hasher tls12-suite.aead (collector.take-hasher tls12-suite.aead.hash-size)
-          key-schedule.add-transcript sh1-transcript.bytes
+          // The client's signature may need a different hash than the rest of the
+          // handshake. That is only known once the server asks for a certificate.
+          hasher := config.client-certificate
+              ? collector.remove-hasher tls12-suite.aead.hash-size
+              : collector.take-hasher tls12-suite.aead.hash-size
+          key-schedule = KeySchedule.from-hasher tls12-suite.aead hasher
+          sh1-bytes := sh1-transcript.bytes
+          key-schedule.add-transcript sh1-bytes
+          collector.add sh1-bytes 0 sh1-bytes.size
           record-reader.set-suite tls12-suite.aead
           record-writer.set-suite tls12-suite.aead
           handshake := tls12.start-client-handshake_ config sh
@@ -343,6 +346,7 @@ class ClientHandshake_:
           handshake.offered-session-id = legacy-session-id
           handshake.client-random = client-random
           handshake.transcript = key-schedule
+          handshake.other-transcripts = collector
           handshake.key-share-group = initial-group
           handshake.key-share = eph
           return handshake.run
@@ -470,7 +474,7 @@ class ClientHandshake_:
         record-reader.allow-plaintext-alerts = true
 
         hs-enc-reader := HandshakeReader
-            (:: read-encrypted-hs-chunk_ record-reader)
+            (:: read-encrypted-hs-slice_ record-reader)
             --transcript-sink=(:: | b from to | key-schedule.add-transcript b from to)
 
         ee := parse-encrypted-extensions hs-enc-reader
@@ -526,7 +530,7 @@ class ClientHandshake_:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid server Finished length")
         server-fin := hs-enc-reader.read-bytes fin-hdr.body-len
         hs-enc-reader.sync-transcript
-        if hs-enc-reader.has-buffered-chunk:
+        if hs-enc-reader.has-buffered-chunk or record-reader.has-buffered-encrypted-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes after server Finished")
 
         expected-server-fin := key-schedule.compute-finished-verify-data
@@ -663,13 +667,11 @@ class ClientHandshake_:
     key-schedule.add-transcript cv
     record-writer.write-handshake-flight cv
 
-  static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
-    rec := record-reader.read-encrypted
-    if not rec:
+  static read-encrypted-hs-slice_ record-reader/RecordReader -> ByteArray:
+    slice := record-reader.read-encrypted-handshake-slice
+    if not slice:
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected EOF during server handshake flight")
-    if rec.content-type != RECORD-TYPE-HANDSHAKE:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted handshake record, got $rec.content-type")
-    return rec.read-all
+    return slice
 
   static find-suite_ suites/List suite-id/int -> CipherSuite?:
     suites.do: | item |
@@ -701,6 +703,8 @@ Connects a client TLS 1.3 $Socket over an already-connected $raw-socket.
 Runs lazily on the first `in.read`/`out.write` or eagerly via `Socket.handshake`.
 */
 open-client-socket raw-socket/tcp.Socket --server-name/string="" --config/ClientConfig=ClientConfig -> Socket:
+  if config.verify-hostname and server-name.is-empty:
+    throw "INVALID_ARGUMENT: server-name is required unless verify-hostname is false"
   return Socket.with-handshake raw-socket (:: | sock _ |
     ClientHandshake_.perform sock server-name config
   )
