@@ -10,7 +10,7 @@ import monitor
 import ..src.client show ClientHandshake_
 import ..src.socket show HandshakeSession
 import ..src.tls13
-import .audit-regression-test show make-server-cert-and-anchor wrap-server-socket_
+import .audit-regression-test show expect-throws-prefix make-server-cert-and-anchor wrap-server-socket_
 import .test-helpers
 
 /**
@@ -64,13 +64,59 @@ test-no-delay-during-handshake:
     client.close
     (result[2] as Socket).close
 
-  // Unchanged if it isn't set during the handshake.
+  // By default, nothing delays the data.
   result := handshake_:: null
-  expect-not (result[1] as TestSocket).no-delay
-  (result[0] as Socket).close
+  client := result[0] as Socket
+  expect client.no-delay
+  expect (result[1] as TestSocket).no-delay
+  client.close
   (result[2] as Socket).close
+
+test-no-delay-before-handshake:
+  pair := TestSocket.pair
+  raw := pair[0] as TestSocket
+  client := Socket.client raw --server-name="test.local"
+  // Restoring the old value must not cork the socket.
+  expect client.no-delay
+  client.no-delay = false
+  expect-not client.no-delay
+  client.no-delay = true
+  expect client.no-delay
+  client.close
+
+test-close-in:
+  result := handshake_:: null
+  client := result[0] as Socket
+  server := result[2] as Socket
+  server.out.write "one"
+  server.out.write "two"
+  expect-equals "one" client.in.read.to-string
+  client.in.close
+  expect-null client.in.read
+  // The other direction still works.
+  client.out.write "ping"
+  expect-equals "ping" server.in.read.to-string
+  client.close
+  server.close
+
+test-missing-server-name:
+  raw := TestSocket.pair[0] as TestSocket
+  expect-throw "INVALID_ARGUMENT: server-name is required unless verify-hostname is false":
+    Socket.client raw
+  (Socket.client raw --config=(ClientConfig --no-verify-hostname)).close
+
+test-server-config:
+  certificate := make-server-cert-and-anchor[0]
+  [[""], ["x" * 256], [1]].do: | protocols/List |
+    expect-throws-prefix "INVALID_ARGUMENT": ServerConfig --certificate=certificate --alpn-protocols=protocols
+    expect-throws-prefix "INVALID_ARGUMENT": ClientConfig --alpn-protocols=protocols
+  expect-throws-prefix "INVALID_ARGUMENT": ServerConfig --certificate=certificate --cipher-suites=["AES"]
 
 main:
   test-close-during-handshake
   test-no-delay-during-handshake
+  test-no-delay-before-handshake
+  test-close-in
+  test-missing-server-name
+  test-server-config
   print "socket-state-test: ALL PASSED"

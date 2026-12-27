@@ -56,6 +56,8 @@ TLS 1.3 socket implementing `net.tcp.Socket` over an underlying TCP socket.
 The TLS 1.3 handshake runs lazily on the first `in.read`/`out.write` (or eagerly
   via $handshake) so `ServerSocket.accept` never blocks on stalled clients.
 
+By default, each write is sent immediately (`no-delay` is `true`).
+
 When `no-delay = false` is set, writes are coalesced ("corked") up to 1024 bytes
   before encrypting a TLS record, preventing per-token HTTP header record
   fragmentation. Corked bytes are sent when the buffer fills, on `out.flush`
@@ -85,6 +87,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   eof-before-handshake_/bool := false
   peer-closed-cleanly_/bool := false
   closed_/bool := false
+  read-closed_/bool := false
   write-closed_/bool := false
 
   suite_/CipherSuite? := null
@@ -105,8 +108,9 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   active-record_/DecryptedRecord? := null
   handshake-frag-buffer_/ByteArray? := null
 
-  // The `no-delay` value for the raw socket after the handshake. Only set during the handshake.
-  no-delay-after-handshake_/bool? := null
+  // The handshake itself wants its messages sent immediately, so `no-delay` is only
+  // applied to the raw socket when it is done.
+  in-handshake_/bool := false
 
   corked_/bool := false
   cork-buf_/ByteArray? := null
@@ -204,15 +208,17 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       if closed_:
         throw "CONNECTION_CLOSED"
 
-      no-delay-after-handshake_ = raw-socket_.no-delay
+      in-handshake_ = true
       catch: raw-socket_.no-delay = true
       session/HandshakeSession? := null
       try:
         res := handshake-runner_.call raw-socket_ allow-empty-eof
         if res: session = res as HandshakeSession
       finally: | is-exception _ |
-        catch: raw-socket_.no-delay = no-delay-after-handshake_
-        no-delay-after-handshake_ = null
+        in-handshake_ = false
+        // Each write is a complete record. Holding back a small one until the peer
+        // has acknowledged the previous one only delays it.
+        if corked_: catch: raw-socket_.no-delay = false
         if is-exception:
           critical-do --no-respect-deadline:
             close-resources_
@@ -251,7 +257,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     return read_
 
   read_ -> ByteArray?:
-    if closed_ or eof-before-handshake_: return null
+    if closed_ or read-closed_ or eof-before-handshake_: return null
     if not ensure-handshake_ --allow-empty-eof=true:
       return null
 
@@ -473,6 +479,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     record-writer_.set-write-keys (TrafficKeys.from-secret suite_ write-secret_)
 
   close-reader_ -> none:
+    read-closed_ = true
     active-record_ = null
 
   /** Deprecated. Use $(out).close. */
@@ -573,14 +580,10 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     return raw-socket_.peer-address
 
   no-delay -> bool:
-    if corked_: return false
-    if no-delay-after-handshake_ != null: return no-delay-after-handshake_
-    return raw-socket_.no-delay
+    return not corked_
 
   no-delay= value/bool -> none:
-    if no-delay-after-handshake_ != null:
-      // Nothing is corked yet, and the handshake itself wants its messages sent immediately.
-      no-delay-after-handshake_ = value
+    if in-handshake_:
       corked_ = not value
       return
     if not value:

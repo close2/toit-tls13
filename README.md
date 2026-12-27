@@ -7,7 +7,7 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
 
 - **Zero C-heap SSL record buffers:** Streams handshakes in bounded memory, encrypts AEAD records in 512-byte chunks, and decrypts received data without copying it (the plaintext reuses the buffers of already decrypted ciphertext), with deterministic cleanup and a single reusable per-connection wire buffer.
 - **Drop-in `net.tcp` interfaces:** `tls13.ServerSocket` implements `net.tcp.ServerSocket` and `tls13.Socket` implements `net.tcp.Socket` (including `tls13.Socket.client` for client connections).
-- **Write coalescing and `socket.out.flush`:** When `no-delay = false`, outgoing writes are corked up to 1024 bytes before encrypting a TLS record to avoid header fragmentation. Corked bytes are drained when the buffer fills, on `socket.out.flush` (or `socket.flush`), when `no-delay = true` is set, or on close. Because nothing flushes corked bytes on a timer, call `socket.out.flush` after the last write of a message.
+- **Write coalescing and `socket.out.flush`:** By default (`no-delay` is `true`) each write is sent immediately. When `no-delay = false`, outgoing writes are corked up to 1024 bytes before encrypting a TLS record to avoid header fragmentation. Corked bytes are drained when the buffer fills, on `socket.out.flush` (or `socket.flush`), when `no-delay = true` is set, or on close. Because nothing flushes corked bytes on a timer, call `socket.out.flush` after the last write of a message.
 - **Server cryptographic profile (`ServerConfig`):**
   - Protocol: TLS 1.3 (`0x0304`) only.
   - Key exchange: `secp384r1` (`P-384`) with automatic `HelloRetryRequest` when clients omit `secp384r1` from their initial `key_share`.

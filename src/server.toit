@@ -87,6 +87,9 @@ class ServerConfig:
       --ticket-key/ByteArray?=null:
     if cipher-suites.is-empty:
       throw "INVALID_ARGUMENT: cipher-suites must not be empty"
+    cipher-suites.do:
+      if it is not CipherSuite: throw "INVALID_ARGUMENT: cipher-suites must contain CipherSuite objects"
+    validate-alpn-protocols alpn-protocols
     if max-concurrent-handshakes < 1:
       throw "INVALID_ARGUMENT: max-concurrent-handshakes must be >= 1"
     if max-pending-handshakes < 1:

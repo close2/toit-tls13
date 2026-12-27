@@ -27,6 +27,8 @@ ALERT-CERTIFICATE-EXPIRED ::= 45
 ALERT-ILLEGAL-PARAMETER ::= 47
 /** TLS alert description: unknown_ca (48). */
 ALERT-UNKNOWN-CA ::= 48
+/** TLS alert description: access_denied (49). */
+ALERT-ACCESS-DENIED ::= 49
 /** TLS alert description: decode_error (50). */
 ALERT-DECODE-ERROR ::= 50
 /** TLS alert description: decrypt_error (51). */
@@ -35,12 +37,18 @@ ALERT-DECRYPT-ERROR ::= 51
 ALERT-PROTOCOL-VERSION ::= 70
 /** TLS alert description: internal_error (80). */
 ALERT-INTERNAL-ERROR ::= 80
+/** TLS alert description: inappropriate_fallback (86). */
+ALERT-INAPPROPRIATE-FALLBACK ::= 86
 /** TLS alert description: user_canceled (90). */
 ALERT-USER-CANCELED ::= 90
 /** TLS alert description: missing_extension (109). */
 ALERT-MISSING-EXTENSION ::= 109
 /** TLS alert description: unsupported_extension (110). */
 ALERT-UNSUPPORTED-EXTENSION ::= 110
+/** TLS alert description: unrecognized_name (112). */
+ALERT-UNRECOGNIZED-NAME ::= 112
+/** TLS alert description: certificate_required (116). */
+ALERT-CERTIFICATE-REQUIRED ::= 116
 /** TLS alert description: no_application_protocol (120). */
 ALERT-NO-APPLICATION-PROTOCOL ::= 120
 

@@ -11,7 +11,7 @@ import ..src.certificate show CERTIFICATE-VERIFY-PAD
 import ..src.client show ClientConfig
 import ..src.client-certificate
 import ..src.constants
-import ..src.der show DerReader
+import ..src.der show DerReader parse-pem-certificates
 import ..src.rsa-pss show rsa-private-key-matches-spki sign-rsa-pss verify-rsa-pss
 
 import .test-helpers
@@ -22,6 +22,7 @@ main:
   test-ecdsa EcKey.CURVE-SECP521R1 SIGNATURE-ECDSA-SECP521R1-SHA512 512
   test-validation
   test-rsa-key-check
+  test-pem
   print "client-certificate-test: ALL PASSED"
 
 test-ecdsa curve/string scheme/int hash-bits/int -> none:
@@ -112,6 +113,15 @@ test-rsa-key-check -> none:
         bad.map: | bytes/ByteArray |
           der-tlv 0x02 ((bytes[0] & 0x80) != 0 ? #[0] + bytes : bytes)
     expect-throw "RSA_SIGNATURE_CHECK_FAILED": rsa-private-key-matches-spki bad-der public
+
+test-pem -> none:
+  der := make-test-certificate --subject-key=(EcKeyPair.generate --curve=EcKey.CURVE-SECP256R1)
+  pem := to-pem-certificate der
+  expect-equals [der, der] (parse-pem-certificates pem + "\r\n" + (pem.replace --all "\n" "\r\n \t"))
+  // All invalid characters lead to the same error.
+  ["!", "é", "€"].do: | invalid/string |
+    expect-throw "OUT_OF_RANGE":
+      parse-pem-certificates (pem.replace "MII" "MI$invalid")
 
 sha-256_ data/ByteArray -> ByteArray:
   hasher := Sha256

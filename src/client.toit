@@ -187,11 +187,7 @@ class ClientConfig:
       throw "INVALID_ARGUMENT: signature-algorithms must not be empty"
     signature-algorithms.do:
       if not SUPPORTED-SIGNATURE-SCHEMES.contains it: throw "INVALID_ARGUMENT: unsupported signature scheme $it"
-    alpn-protocols.do: | proto |
-      if proto is not string: throw "INVALID_ARGUMENT: alpn-protocols must contain strings"
-      size := (proto as string).size
-      if size < 1 or size > MAX-ALPN-PROTO-LEN:
-        throw "INVALID_ARGUMENT: ALPN protocol names must be 1..255 bytes"
+    validate-alpn-protocols alpn-protocols
     validate-spki-pins spki-pins
     if record-size-limit == null or record-size-limit == 0:
       this.record-size-limit = null
@@ -707,6 +703,8 @@ Connects a client TLS 1.3 $Socket over an already-connected $raw-socket.
 Runs lazily on the first `in.read`/`out.write` or eagerly via `Socket.handshake`.
 */
 open-client-socket raw-socket/tcp.Socket --server-name/string="" --config/ClientConfig=ClientConfig -> Socket:
+  if config.verify-hostname and server-name.is-empty:
+    throw "INVALID_ARGUMENT: server-name is required unless verify-hostname is false"
   return Socket.with-handshake raw-socket (:: | sock _ |
     ClientHandshake_.perform sock server-name config
   )
