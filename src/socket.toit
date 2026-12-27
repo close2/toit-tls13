@@ -80,7 +80,9 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   eof-before-handshake_/bool := false
   peer-closed-cleanly_/bool := false
   closed_/bool := false
+  read-closed_/bool := false
   write-closed_/bool := false
+  in-handshake_/bool := false
 
   suite_/CipherSuite? := null
   record-reader_/RecordReader? := null
@@ -117,6 +119,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   (`null` indicates clean EOF before `ClientHello`).
   */
   constructor.with-handshake .raw-socket_ .handshake-runner_:
+    catch: raw-socket_.no-delay = true
     add-finalizer this:: this.close-silent_
 
   /**
@@ -177,7 +180,8 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
 
   /** Whether the peer cleanly terminated the stream with TLS `close_notify`. */
   received-close-notify -> bool:
-    return peer-closed-cleanly_ or (record-reader_ != null and record-reader_.is-peer-closed)
+    return handshake-completed_ and not eof-before-handshake_
+        and (peer-closed-cleanly_ or (record-reader_ != null and record-reader_.is-peer-closed))
 
   /**
   Explicitly completes the TLS 1.3 handshake if it has not completed yet.
@@ -194,14 +198,15 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       if closed_:
         throw "CONNECTION_CLOSED"
 
-      prev-no-delay := raw-socket_.no-delay
+      in-handshake_ = true
       catch: raw-socket_.no-delay = true
       session/HandshakeSession? := null
       try:
         res := handshake-runner_.call raw-socket_ allow-empty-eof
         if res: session = res as HandshakeSession
       finally: | is-exception _ |
-        catch: raw-socket_.no-delay = prev-no-delay
+        in-handshake_ = false
+        catch: raw-socket_.no-delay = not corked_
         if is-exception:
           critical-do --no-respect-deadline:
             close-resources_
@@ -234,7 +239,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     return read_
 
   read_ -> ByteArray?:
-    if closed_ or eof-before-handshake_: return null
+    if closed_ or read-closed_ or eof-before-handshake_: return null
     if not ensure-handshake_ --allow-empty-eof=true:
       return null
 
@@ -245,6 +250,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
           if slice: return slice
           active-record_ = null
 
+        record-reader_.in-handshake-message = handshake-frag-buffer_ != null
         rec := record-reader_.read-encrypted
         if not rec:
           if handshake-frag-buffer_:
@@ -259,7 +265,6 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
           continue
 
         if rec.content-type == RECORD-TYPE-HANDSHAKE:
-          record-reader_.note-control-record
           handle-post-handshake-bytes_ rec.read-all
           continue
 
@@ -291,30 +296,36 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
 
       if msg-type == HS-KEY-UPDATE:
         if avail < 4:
+          if cursor == 0: record-reader_.note-control-record
           handshake-frag-buffer_ = combined[cursor..].copy
           return
         body-len := io.BIG-ENDIAN.uint24 combined (cursor + 1)
         if body-len != 1:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid KeyUpdate length $body-len")
         if avail < 5:
+          if cursor == 0: record-reader_.note-control-record
           handshake-frag-buffer_ = combined[cursor..].copy
           return
-        if cursor != 0 or combined.size != 5:
-          // RFC 8446 Section 5.1: KeyUpdate must align on a record boundary.
+        if cursor + 5 != combined.size:
+          // RFC 8446 Section 5.1: KeyUpdate must align on the end of a record.
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes span KeyUpdate boundary")
+        record-reader_.note-control-record
         handle-key-update_ combined[cursor + 4]
         return
 
       if msg-type == HS-NEW-SESSION-TICKET and is-client_:
         if avail < 4:
+          if cursor == 0: record-reader_.note-control-record
           handshake-frag-buffer_ = combined[cursor..].copy
           return
         body-len := io.BIG-ENDIAN.uint24 combined (cursor + 1)
         if body-len > MAX-NEW-SESSION-TICKET-SIZE:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "NewSessionTicket exceeds maximum size $body-len")
         if avail < 4 + body-len:
+          if cursor == 0: record-reader_.note-control-record
           handshake-frag-buffer_ = combined[cursor..].copy
           return
+        record-reader_.note-control-record
         parsed := parse-new-session-ticket combined[cursor + 4 .. cursor + 4 + body-len]
         if parsed.lifetime-s > 0 and new-session-ticket-handler_ and resumption-master-secret_:
           psk := key-schedule_.derive-resumption-psk
@@ -322,6 +333,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
               --ticket-nonce=parsed.nonce
           new-session-ticket-handler_.call parsed suite_ psk
         cursor += 4 + body-len
+        if cursor < combined.size: yield
         continue
 
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected post-handshake message $msg-type")
@@ -338,10 +350,12 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
       if data[cursor] != HS-HELLO-REQUEST or not is-client_:
         throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected post-handshake message $data[cursor]")
       if data.size - cursor < 4:
+        if cursor == 0: record-reader_.note-control-record
         handshake-frag-buffer_ = data[cursor..].copy
         return
       if (io.BIG-ENDIAN.uint24 data (cursor + 1)) != 0:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid HelloRequest length")
+      record-reader_.note-control-record
       cursor += 4
 
   handle-key-update_ req/int -> none:
@@ -444,6 +458,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     record-writer_.set-write-keys (TrafficKeys.from-secret suite_ write-secret_)
 
   close-reader_ -> none:
+    read-closed_ = true
     active-record_ = null
 
   /** Deprecated. Use $(out).close. */
@@ -504,6 +519,7 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
   close-resources_ -> none:
     remove-finalizer this
     closed_ = true
+    read-closed_ = true
     write-closed_ = true
     corked_ = false
     cork-len_ = 0
@@ -544,12 +560,13 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
     return raw-socket_.peer-address
 
   no-delay -> bool:
-    return not corked_ and raw-socket_.no-delay
+    return not corked_
 
   no-delay= value/bool -> none:
     if not value:
       corked_ = true
-      raw-socket_.no-delay = false
+      if not in-handshake_:
+        catch: raw-socket_.no-delay = false
       return
     corked_ = false
     if handshake-completed_ and record-writer_ and record-writer_.is-encrypted and not write-closed_ and not closed_:
@@ -561,10 +578,17 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
             if is-exception:
               critical-do --no-respect-deadline:
                 close-resources_
-    raw-socket_.no-delay = true
+    if not in-handshake_:
+      catch: raw-socket_.no-delay = true
 
   mtu -> int:
-    return raw-socket_.mtu
+    overhead := 29
+    if suite_:
+      overhead = RECORD-HEADER-SIZE + suite_.tag-size + (tls12-suite_ ? tls12-suite_.explicit-nonce-size : 1)
+    raw-avail := max 1 (raw-socket_.mtu - overhead)
+    if record-writer_:
+      return max 1 (min raw-avail record-writer_.max-plaintext-size)
+    return raw-avail
 
   static combine-bytes_ a/ByteArray b/ByteArray -> ByteArray:
     out := ByteArray (a.size + b.size)

@@ -170,8 +170,10 @@ byte-exact deferred transcript hashing synced at $sync-transcript.
 class HandshakeReader extends io.Reader:
   chunk-supplier_/Lambda
   transcript-sink_/Lambda? := null
+  record-reader_/RecordReader? := null
   limit_/int? := null
   delivered_/int := 0
+  msg-start_/int := 0
   chunk_/ByteArray? := null
   pos_/int := 0
 
@@ -180,8 +182,14 @@ class HandshakeReader extends io.Reader:
   hashed-total_/int := 0
   defer-sync_/bool := false
 
-  constructor .chunk-supplier_ --transcript-sink/Lambda?=null:
+  constructor .chunk-supplier_ --transcript-sink/Lambda?=null --record-reader/RecordReader?=null:
     transcript-sink_ = transcript-sink
+    record-reader_ = record-reader
+
+  /** Marks the start of a new handshake message for interleaving checks. */
+  mark-message-start -> none:
+    msg-start_ = processed
+    if record-reader_: record-reader_.in-handshake-message = false
 
   /**
   Replaces the transcript sink.
@@ -219,6 +227,7 @@ class HandshakeReader extends io.Reader:
       sync-transcript
     finally:
       transcript-sink_ = sink
+    mark-message-start
 
   /** Limits total bytes delivered from the underlying stream to $limit. */
   set-limit limit/int? -> none:
@@ -240,12 +249,16 @@ class HandshakeReader extends io.Reader:
       if pending-pos_ == head.size:
         pending-hash_.remove-first
         pending-pos_ = 0
+    if record-reader_ and limit_ != null and processed >= limit_:
+      record-reader_.in-handshake-message = false
 
   read_ -> ByteArray?:
     if not defer-sync_: sync-transcript
     if limit_ != null and delivered_ >= limit_:
       return null
     while chunk_ == null or pos_ >= chunk_.size:
+      if record-reader_:
+        record-reader_.in-handshake-message = delivered_ > msg-start_
       next := chunk-supplier_.call
       if next == null: return null
       chunk_ = next as ByteArray
@@ -268,6 +281,7 @@ Streams and parses a `ClientHello` message from $reader in O(1) memory,
 matching against $criteria without materializing unbounded wire lists.
 */
 parse-client-hello reader/HandshakeReader criteria/ClientHelloCriteria -> ParsedClientHello:
+  reader.mark-message-start
   reader.set-limit 4
   msg-type/int := 0
   body-len/int := 0
@@ -463,7 +477,7 @@ parse-client-hello reader/HandshakeReader criteria/ClientHelloCriteria -> Parsed
                 // RFC 6066 Section 3: MUST NOT contain more than one name of the same name_type.
                 throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Duplicate SNI host_name")
               name-bytes := reader.read-bytes name-len
-              if not is-valid-sni-hostname_ name-bytes:
+              if not is-valid-sni-hostname name-bytes:
                 throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid SNI host_name syntax")
               ch.server-name = name-bytes.to-string
             else:
@@ -564,7 +578,8 @@ class PskIdentity_:
 mix-hash_ h/int value/int -> int:
   return ((h ^ value) * 0x01000193) & 0xffffffff
 
-is-valid-sni-hostname_ bytes/ByteArray -> bool:
+/** Whether $bytes is a syntactically valid DNS host name for TLS SNI. */
+is-valid-sni-hostname bytes/ByteArray -> bool:
   if bytes.is-empty or bytes.size > MAX-SNI-HOST-LEN: return false
   if bytes[0] == '.' or bytes[bytes.size - 1] == '.': return false
   prev-dot := false
@@ -906,6 +921,7 @@ class HandshakeHeader:
 Reads the 4-byte TLS handshake header and limits $reader to the message body.
 */
 parse-handshake-header reader/HandshakeReader --expected-type/int?=null --max-len/int=MAX-CLIENT-HELLO-SIZE -> HandshakeHeader:
+  reader.mark-message-start
   base := reader.processed
   reader.set-limit (base + 4)
   msg-type/int := 0

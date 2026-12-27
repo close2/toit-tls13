@@ -10,7 +10,7 @@ import io
 import .certificate show CERTIFICATE-VERIFY-PAD
 import .constants
 import .der
-import .rsa-pss show rsa-private-key-matches-spki sign-rsa-pss sign-rsa-pss-digest
+import .rsa-pss show RsaPrivateKey RsaPublicKey sign-rsa-pss-digest-with-key sign-rsa-pss-with-key
 import .x509 show ParsedX509Certificate
 
 /**
@@ -34,6 +34,8 @@ class ClientCertificate:
   private-key/any
   // The ECDSA signature scheme matching the curve, or null for RSA keys.
   ecdsa-scheme_/int?
+  // Parsed RSA private key with cached blinding state, or null for EC keys.
+  rsa-key_/RsaPrivateKey? := null
 
   /**
   Constructs a client certificate from DER $certificates (leaf first) and the
@@ -59,12 +61,25 @@ class ClientCertificate:
       if private-key is not RsaKey or not (private-key as RsaKey).is-private:
         throw "INVALID_ARGUMENT: the certificate has an RSA key; private-key must be a private RsaKey"
       ecdsa-scheme_ = null
-      matches := false
-      err := catch --unwind=(: is-unrecoverable-error it):
-        matches = rsa-private-key-matches-spki (private-key as RsaKey).der leaf-spki
-      if err: throw "UNSUPPORTED_CERTIFICATE_KEY: $err"
-      if not matches:
+      public := RsaPublicKey.from-spki leaf-spki
+      if not public:
         throw "CERTIFICATE_KEY_MISMATCH: leaf certificate does not match private key"
+      parsed-rsa/RsaPrivateKey? := null
+      err := catch --unwind=(: is-unrecoverable-error it):
+        parsed-rsa = RsaPrivateKey.parse (private-key as RsaKey).der
+      if err or not parsed-rsa:
+        throw "UNSUPPORTED_CERTIFICATE_KEY: $err"
+      if parsed-rsa.modulus != public.modulus or parsed-rsa.exponent != public.exponent:
+        parsed-rsa.clear
+        throw "CERTIFICATE_KEY_MISMATCH: leaf certificate does not match private key"
+      probe := ByteArray public.modulus.size
+      probe[probe.size - 1] = 2
+      trial-err := catch --unwind=(: is-unrecoverable-error it):
+        parsed-rsa.sign-raw probe
+      if trial-err:
+        parsed-rsa.clear
+        throw "UNSUPPORTED_CERTIFICATE_KEY: $trial-err"
+      rsa-key_ = parsed-rsa
 
   /**
   Constructs a client certificate from a PEM chain $pem-chain (leaf first) and
@@ -94,21 +109,33 @@ class ClientCertificate:
     return null
 
   /**
-  The scheme for a TLS 1.2 `CertificateVerify` with the given $hash-bits,
-    chosen from the server's $accepted schemes, or `null`.
+  The scheme for a TLS 1.2 `CertificateVerify`, chosen from the server's
+    $accepted schemes, or `null`.
 
-  TLS 1.2 signs the whole handshake, and this client only keeps the running
-    hash of the PRF, so the scheme must use the same hash.
+  When $hash-bits is given, only that hash size is considered. Otherwise all
+    supported SHA-2 hashes are tried, starting with $preferred-hash-bits (the
+    PRF hash, which avoids keeping an extra running transcript hash when
+    accepted) and, for ECDSA keys, the curve's natural hash.
   */
-  select-tls12-scheme accepted/List --hash-bits/int -> int?:
-    candidates := ?
-    if ecdsa-scheme_:
-      // In TLS 1.2, ECDSA schemes only fix the hash, not the curve.
-      candidates = [ecdsa-scheme-for-hash_ hash-bits]
+  select-tls12-scheme accepted/List --hash-bits/int?=null --preferred-hash-bits/int?=null -> int?:
+    hash-order := []
+    if hash-bits != null:
+      hash-order.add hash-bits
     else:
-      candidates = [rsa-pkcs1-scheme-for-hash_ hash-bits, rsa-pss-scheme-for-hash_ hash-bits]
-    candidates.do:
-      if it and accepted.contains it: return it
+      if preferred-hash-bits != null: hash-order.add preferred-hash-bits
+      if ecdsa-scheme_:
+        curve-hash := scheme-hash-bits_ ecdsa-scheme_
+        if not hash-order.contains curve-hash: hash-order.add curve-hash
+      [256, 384, 512].do:
+        if not hash-order.contains it: hash-order.add it
+    hash-order.do: | bits/int |
+      if ecdsa-scheme_:
+        // In TLS 1.2, ECDSA schemes only fix the hash, not the curve.
+        scheme := ecdsa-scheme-for-hash_ bits
+        if scheme and accepted.contains scheme: return scheme
+      else:
+        [rsa-pkcs1-scheme-for-hash_ bits, rsa-pss-scheme-for-hash_ bits].do:
+          if it and accepted.contains it: return it
     return null
 
   /**
@@ -122,7 +149,7 @@ class ClientCertificate:
     content.replace (content.size - transcript-hash.size) transcript-hash
     hash-bits := scheme-hash-bits_ scheme
     if is-rsa:
-      return sign-rsa-pss (private-key as RsaKey).der content --hash-bits=hash-bits
+      return sign-rsa-pss-with-key (rsa-key_ as RsaPrivateKey) content --hash-bits=hash-bits
     return (private-key as EcKey).sign-digest (digest_ hash-bits content) --hash=hash-bits
 
   /**
@@ -134,8 +161,20 @@ class ClientCertificate:
     if not is-rsa:
       return (private-key as EcKey).sign-digest digest --hash=hash-bits
     if scheme == (rsa-pss-scheme-for-hash_ hash-bits):
-      return sign-rsa-pss-digest (private-key as RsaKey).der digest --hash-bits=hash-bits
+      return sign-rsa-pss-digest-with-key (rsa-key_ as RsaPrivateKey) digest --hash-bits=hash-bits
     return (private-key as RsaKey).sign-digest digest --hash=hash-bits
+
+  /**
+  Zeroes all stored private key material and cached RSA blinding state.
+  */
+  clear -> none:
+    if is-rsa:
+      (private-key as RsaKey).der.fill 0
+      if rsa-key_:
+        rsa-key_.clear
+        rsa-key_ = null
+    else:
+      (private-key as EcKey).der.fill 0
 
   static scheme-hash-bits_ scheme/int -> int:
     if scheme == SIGNATURE-ECDSA-SECP256R1-SHA256 or scheme == SIGNATURE-RSA-PKCS1-SHA256

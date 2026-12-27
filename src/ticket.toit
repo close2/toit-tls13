@@ -75,11 +75,32 @@ class TicketSealer:
   */
   static binding --server-name/string? --alpn/string? -> ByteArray:
     h := Sha256
-    h.add #[server-name ? 1 : 0]
-    if server-name: h.add server-name.to-ascii-lower
-    h.add #[0, alpn ? 1 : 0]
-    if alpn: h.add alpn
+    len := ByteArray 2
+    if server-name:
+      lower := server-name.to-ascii-lower
+      BIG-ENDIAN.put-uint16 len 0 lower.size
+      h.add #[1]
+      h.add len
+      h.add lower
+    else:
+      h.add #[0]
+    if alpn:
+      BIG-ENDIAN.put-uint16 len 0 alpn.size
+      h.add #[1]
+      h.add len
+      h.add alpn
+    else:
+      h.add #[0]
     return h.get
+
+  /** Zeroes current and previous sealing keys. */
+  close -> none:
+    mutex_.do:
+      current-key_.fill 0
+      if previous-key_:
+        previous-key_.fill 0
+        previous-key_ = null
+      previous-key-id_ = -1
 
   now-ms_ -> int:
     return fixed-key_ ? Time.now.ms-since-epoch : (Time.monotonic-us / 1000)

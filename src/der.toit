@@ -181,9 +181,11 @@ parse-pem-certificates pem/string -> List:
     throw "INVALID_PEM: no CERTIFICATE blocks found"
   return certs
 
-strip-pem-whitespace_ s/string -> string:
+strip-pem-whitespace_ s/string -> ByteArray:
   out := io.Buffer
-  s.do: | c |
-    if c != '\n' and c != '\r' and c != ' ' and c != '\t':
-      out.write-byte c
-  return out.bytes.to-string
+  for i := 0; i < s.size; i++:
+    c := s.at --raw i
+    if c == '\n' or c == '\r' or c == ' ' or c == '\t': continue
+    if c > 0x7f: throw "INVALID_PEM: non-ASCII character in PEM body"
+    out.write-byte c
+  return out.bytes

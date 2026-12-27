@@ -75,6 +75,12 @@ class CertificateChain:
     digest := hasher.get
     return private-key.sign-digest digest --hash=hash-alg
 
+  /**
+  Zeroes the stored private key bytes.
+  */
+  clear -> none:
+    private-key.der.fill 0
+
   static extract-leaf-spki_ leaf-der/ByteArray -> ByteArray:
     leaf/ParsedX509Certificate? := null
     err := catch --unwind=(: is-unrecoverable-error it):

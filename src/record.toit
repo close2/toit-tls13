@@ -135,6 +135,14 @@ class DecryptedRecord:
 
   constructor .content-type .slices_:
 
+  /** Returns `true` if at least one non-empty unconsumed slice remains. */
+  has-more -> bool:
+    while slice-index_ < slices_.size:
+      slice := slices_[slice-index_]
+      if slice and (slice as ByteArray).size > 0: return true
+      slices_[slice-index_++] = null
+    return false
+
   /**
   Returns the next unconsumed plaintext slice, releasing its reference for GC,
   or `null` once all slices of this record have been consumed.
@@ -176,6 +184,9 @@ class RecordWriter:
   // Reusable per-connection buffer holding one complete encrypted record
   // (header + ciphertext + tag), so each record is a single `writer_.write`.
   wire-buf_/ByteArray? := null
+  // Two alternating scratch buffers for chunked `Aead_.add` calls.
+  aead-buf-a_/ByteArray? := null
+  aead-buf-b_/ByteArray? := null
 
   // TLS 1.2 record protection: `null` for TLS 1.3, otherwise the size of the
   // explicit per-record nonce (8 for AES-GCM, 0 for ChaCha20-Poly1305).
@@ -183,6 +194,10 @@ class RecordWriter:
 
   constructor .writer_ .suite_ --max-plaintext-size/int=DEFAULT-WRITE-RECORD-SIZE:
     max-plaintext-size_ = clamp-record-size_ max-plaintext-size
+
+  /** Current maximum outgoing plaintext bytes per TLS record. */
+  max-plaintext-size -> int:
+    return max-plaintext-size_
 
   /** Updates the cipher suite before encrypted keys are installed. */
   set-suite suite/CipherSuite -> none:
@@ -318,11 +333,12 @@ class RecordWriter:
       try:
         encryptor.start --authenticated-data=wire[..RECORD-HEADER-SIZE]
         offset := RECORD-HEADER-SIZE
+        step := 0
         List.chunk-up r-from r-to AEAD-CHUNK-SIZE_: | c-from c-to c-len |
           is-last := c-to == r-to
-          // Aead_.add consumes (and later reuses) the passed buffer, so give
-          // it a disposable chunk rather than a view of the wire buffer.
-          chunk := ByteArray (is-last ? c-len + 1 : c-len)
+          // Aead_.add consumes (and reuses) the passed buffer, so alternate
+          // between two scratch buffers rather than allocating per chunk.
+          chunk := aead-scratch_ step++ (is-last ? c-len + 1 : c-len)
           data.write-to-byte-array chunk --at=0 c-from c-to
           if is-last: chunk[c-len] = content-type
           ct := encryptor.add chunk
@@ -363,8 +379,9 @@ class RecordWriter:
       try:
         encryptor.start --authenticated-data=(tls12-additional-data seq content-type r-len)
         offset := RECORD-HEADER-SIZE + explicit-size
+        step := 0
         List.chunk-up r-from r-to AEAD-CHUNK-SIZE_: | c-from c-to c-len |
-          chunk := ByteArray c-len
+          chunk := aead-scratch_ step++ c-len
           data.write-to-byte-array chunk --at=0 c-from c-to
           ct := encryptor.add chunk
           wire.replace offset ct
@@ -379,11 +396,24 @@ class RecordWriter:
       writer_.write wire 0 total
     return to - from
 
-  /** Clears retained traffic keys, the wire buffer, and any handshake cork buffer. */
+  aead-scratch_ step/int size/int -> ByteArray:
+    if not aead-buf-a_:
+      aead-buf-a_ = ByteArray (AEAD-CHUNK-SIZE_ + 1)
+      aead-buf-b_ = ByteArray (AEAD-CHUNK-SIZE_ + 1)
+    buf := (step & 1) == 0 ? aead-buf-a_ : aead-buf-b_
+    return buf[..size]
+
+  /** Clears retained traffic keys, the wire buffer, and any scratch/cork buffers. */
   close -> none:
     if wire-buf_:
       wire-buf_.fill 0
       wire-buf_ = null
+    if aead-buf-a_:
+      aead-buf-a_.fill 0
+      aead-buf-a_ = null
+    if aead-buf-b_:
+      aead-buf-b_.fill 0
+      aead-buf-b_ = null
     if hs-cork-buf_:
       hs-cork-buf_.fill 0
       hs-cork-buf_ = null
@@ -407,6 +437,8 @@ class RecordReader:
   read-keys_/TrafficKeys? := null
   allow-ccs/bool := false
   allow-plaintext-alerts/bool := false
+  allow-application-data/bool := true
+  in-handshake-message/bool := false
   require-close-notify/bool := true
   local-record-size-limit_/int? := null
   local-max-fragment-length_/int? := null
@@ -420,6 +452,7 @@ class RecordReader:
   ignore-warning-alerts/bool := false
 
   plaintext-hs-remaining_/int := 0
+  pending-hs-record_/DecryptedRecord? := null
   peer-closed_/bool := false
   // See $RecordWriter.tls12-explicit-nonce-size_.
   tls12-explicit-nonce-size_/int? := null
@@ -489,6 +522,8 @@ class RecordReader:
       length := BIG-ENDIAN.uint16 header 3
 
       if record-type == RECORD-TYPE-CHANGE-CIPHER-SPEC:
+        if in-handshake-message:
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Interleaved ChangeCipherSpec inside handshake message")
         ccs-count_++
         if not allow-ccs or ccs-count_ > MAX-CCS-RECORDS_:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected ChangeCipherSpec")
@@ -505,6 +540,10 @@ class RecordReader:
         if length != 2 or not reader_.try-ensure-buffered 2:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Malformed alert record")
         alert-bytes := reader_.read-bytes 2
+        if alert-bytes[0] != ALERT-LEVEL-WARNING and alert-bytes[0] != ALERT-LEVEL-FATAL:
+          throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid TLS alert level $alert-bytes[0]")
+        if in-handshake-message and (alert-bytes[0] != ALERT-LEVEL-FATAL or alert-bytes[1] == ALERT-CLOSE-NOTIFY):
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Interleaved alert inside handshake message")
         if handle-alert_ alert-bytes[0] alert-bytes[1]:
           return null
         note-control-record
@@ -565,6 +604,32 @@ class RecordReader:
     return plaintext-hs-remaining_ > 0
 
   /**
+  Returns `true` if unread slices remain inside the last decrypted handshake record.
+  */
+  has-buffered-encrypted-handshake -> bool:
+    return pending-hs-record_ != null and pending-hs-record_.has-more
+
+  /**
+  Streams slices of decrypted handshake records without copying them into a
+    single contiguous buffer.
+  */
+  read-encrypted-handshake-slice
+      --allow-eof/bool=false
+      --unexpected-eof-message/string="Unexpected EOF during handshake" -> ByteArray?:
+    while true:
+      if pending-hs-record_:
+        slice := pending-hs-record_.next-slice
+        if slice: return slice
+        pending-hs-record_ = null
+      rec := read-encrypted
+      if not rec:
+        if allow-eof: return null
+        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE unexpected-eof-message)
+      if rec.content-type != RECORD-TYPE-HANDSHAKE:
+        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted handshake record, got $rec.content-type")
+      pending-hs-record_ = rec
+
+  /**
   Reads and authenticates the next encrypted TLS 1.3 record, stripping inner
   padding and handling TLS alerts. Returns `null` on authenticated `close_notify`.
   */
@@ -587,6 +652,8 @@ class RecordReader:
       wire-len := BIG-ENDIAN.uint16 header 3
 
       if record-type == RECORD-TYPE-CHANGE-CIPHER-SPEC:
+        if in-handshake-message:
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Interleaved ChangeCipherSpec inside handshake message")
         ccs-count_++
         if not allow-ccs or ccs-count_ > MAX-CCS-RECORDS_:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected ChangeCipherSpec")
@@ -632,7 +699,7 @@ class RecordReader:
         decryptor.start --authenticated-data=header
         remaining := ciphertext-len
         while remaining > 0:
-          encrypted := reader_.read --max-size=remaining
+          encrypted := reader_.read --max-size=(min remaining AEAD-CHUNK-SIZE_)
           if not encrypted:
             throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Unexpected EOF inside encrypted record")
           remaining -= encrypted.size
@@ -642,6 +709,7 @@ class RecordReader:
           // copy of every received byte.
           plain := decryptor.add encrypted
           if plain.size > 0: slices.add plain
+          if remaining > 0: yield
         if not reader_.try-ensure-buffered suite_.tag-size:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated AEAD tag")
         tag := reader_.read-bytes suite_.tag-size
@@ -672,6 +740,10 @@ class RecordReader:
         alert-payload := join-slices_ slices
         if alert-payload.size != 2:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid encrypted alert payload")
+        if alert-payload[0] != ALERT-LEVEL-WARNING and alert-payload[0] != ALERT-LEVEL-FATAL:
+          throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid TLS alert level $alert-payload[0]")
+        if in-handshake-message and (alert-payload[0] != ALERT-LEVEL-FATAL or alert-payload[1] == ALERT-CLOSE-NOTIFY):
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Interleaved alert inside handshake message")
         if handle-alert_ alert-payload[0] alert-payload[1]:
           return null
         note-control-record
@@ -683,6 +755,8 @@ class RecordReader:
         return DecryptedRecord inner-type slices
 
       if inner-type == RECORD-TYPE-APPLICATION-DATA:
+        if not allow-application-data:
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted handshake record, got $inner-type")
         if slices.is-empty:
           note-control-record
           continue
@@ -710,6 +784,8 @@ class RecordReader:
           and record-type != RECORD-TYPE-ALERT:
         // This includes ChangeCipherSpec: renegotiation is not supported.
         throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected record type $record-type")
+      if record-type == RECORD-TYPE-APPLICATION-DATA and not allow-application-data:
+        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted handshake record, got $record-type")
       if version != LEGACY-VERSION-TLS12:
         throw (TlsAlertException.fatal ALERT-PROTOCOL-VERSION "Unexpected record version $version")
       if wire-len < explicit-size + tag-size:
@@ -737,13 +813,14 @@ class RecordReader:
         decryptor.start --authenticated-data=(tls12-additional-data seq record-type plaintext-len)
         remaining := plaintext-len
         while remaining > 0:
-          encrypted := reader_.read --max-size=remaining
+          encrypted := reader_.read --max-size=(min remaining AEAD-CHUNK-SIZE_)
           if not encrypted:
             throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Unexpected EOF inside encrypted record")
           remaining -= encrypted.size
           // See $read-encrypted: the decryptor may reuse the bytes.
           plain := decryptor.add encrypted
           if plain.size > 0: slices.add plain
+          if remaining > 0: yield
         if not reader_.try-ensure-buffered tag-size:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated AEAD tag")
         tag := reader_.read-bytes tag-size
@@ -761,6 +838,10 @@ class RecordReader:
         alert-payload := join-slices_ slices
         if alert-payload.size != 2:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid encrypted alert payload")
+        if alert-payload[0] != ALERT-LEVEL-WARNING and alert-payload[0] != ALERT-LEVEL-FATAL:
+          throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid TLS alert level $alert-payload[0]")
+        if in-handshake-message and (alert-payload[0] != ALERT-LEVEL-FATAL or alert-payload[1] == ALERT-CLOSE-NOTIFY):
+          throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Interleaved alert inside handshake message")
         if handle-alert_ alert-payload[0] alert-payload[1]:
           return null
         note-control-record
@@ -774,8 +855,9 @@ class RecordReader:
         continue
       return DecryptedRecord record-type slices
 
-  /** Clears retained traffic keys. */
+  /** Clears retained traffic keys and any pending handshake record slices. */
   close -> none:
+    pending-hs-record_ = null
     if read-keys_:
       read-keys_.clear
       read-keys_ = null
@@ -785,6 +867,8 @@ class RecordReader:
   ignorable warning (`user_canceled`), or throws `TlsAlertException` on fatal alert.
   */
   handle-alert_ level/int description/int -> bool:
+    if level != ALERT-LEVEL-WARNING and level != ALERT-LEVEL-FATAL:
+      throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Invalid TLS alert level $level")
     if description == ALERT-CLOSE-NOTIFY:
       peer-closed_ = true
       return true

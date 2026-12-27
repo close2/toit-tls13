@@ -33,6 +33,13 @@ OID-KP-SERVER-AUTH_ ::= #[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
 MIN-VALID-RTC-EPOCH-S_ ::= 1765000000  // ~2025-12-06
 
 /**
+Optional interface for trust-root lists that can match a DER `subject` DN
+  without allocating $TrustAnchor objects or CA name strings for non-matches.
+*/
+interface SubjectIndexedTrustRoots:
+  do-with-subject-dn subject-dn-der/ByteArray [block] -> none
+
+/**
 Compact X.509 trust anchor storing only the CA's canonical DER `subject` DN and
 DER `SubjectPublicKeyInfo`.
 */
@@ -615,6 +622,10 @@ check-validity_ cert/ParsedX509Certificate now-epoch-s/int? --unsynced-clock/boo
       throw (TlsAlertException.fatal ALERT-CERTIFICATE-EXPIRED "Certificate expired before minimum valid epoch")
 
 matches-trust-anchor_ cert/ParsedX509Certificate trust-roots/List -> bool:
+  if trust-roots is SubjectIndexedTrustRoots:
+    (trust-roots as SubjectIndexedTrustRoots).do-with-subject-dn cert.subject-dn-der: | anchor/TrustAnchor |
+      if cert.spki-der == anchor.spki-der: return true
+    return false
   trust-roots.do: | item |
     anchor := item as TrustAnchor
     if cert.subject-dn-der == anchor.subject-dn-der and cert.spki-der == anchor.spki-der:
@@ -622,6 +633,10 @@ matches-trust-anchor_ cert/ParsedX509Certificate trust-roots/List -> bool:
   return false
 
 signed-by-trust-anchor_ child/ParsedX509Certificate trust-roots/List -> TrustAnchor?:
+  if trust-roots is SubjectIndexedTrustRoots:
+    (trust-roots as SubjectIndexedTrustRoots).do-with-subject-dn child.issuer-dn-der: | anchor/TrustAnchor |
+      if verify-x509-signature child anchor.spki-der: return anchor
+    return null
   trust-roots.do: | item |
     anchor := item as TrustAnchor
     if child.issuer-dn-der == anchor.subject-dn-der:

@@ -22,6 +22,7 @@ Supported profile:
   `Certificate`.
 */
 
+import crypto
 import crypto.ec show EcKey EcKeyPair
 import crypto.rsa show RsaKey
 import io
@@ -209,7 +210,8 @@ class Tls12Config:
       --record-writer/RecordWriter
       --transcript/KeySchedule
       --key-share-group/int
-      --key-share/EcKeyPair -> HandshakeSession:
+      --key-share/EcKeyPair
+      --extra-hashers/Map={:} -> HandshakeSession:
     suite := find-suite server-hello.cipher-suite-id
     if not suite:
       throw (TlsAlertException.fatal ALERT-ILLEGAL-PARAMETER "Server selected unoffered cipher suite")
@@ -224,6 +226,7 @@ class Tls12Config:
         --record-reader=record-reader
         --record-writer=record-writer
         --transcript=transcript
+        --extra-hashers=extra-hashers
     return handshake.run
         --offered-session-id=offered-session-id
         --key-share-group=key-share-group
@@ -278,6 +281,7 @@ class Tls12ClientHandshake_:
   record-reader_/RecordReader
   record-writer_/RecordWriter
   transcript_/KeySchedule
+  extra-hashers_/Map
   hello-requests_/int := 0
 
   constructor
@@ -290,7 +294,8 @@ class Tls12ClientHandshake_:
       --hs-reader/HandshakeReader
       --record-reader/RecordReader
       --record-writer/RecordWriter
-      --transcript/KeySchedule:
+      --transcript/KeySchedule
+      --extra-hashers/Map={:}:
     config_ = config
     tls12_ = tls12
     suite_ = suite
@@ -301,6 +306,7 @@ class Tls12ClientHandshake_:
     record-reader_ = record-reader
     record-writer_ = record-writer
     transcript_ = transcript
+    extra-hashers_ = extra-hashers
 
   run --offered-session-id/ByteArray --key-share-group/int --key-share/EcKeyPair -> HandshakeSession:
     sh := server-hello_
@@ -321,7 +327,10 @@ class Tls12ClientHandshake_:
 
     apply-record-limits_
 
-    hs-reader_.set-transcript-sink (:: | b from to | transcript_.add-transcript b from to)
+    hs-reader_.set-transcript-sink (:: | b from to |
+      transcript_.add-transcript b from to
+      extra-hashers_.do: | _ h | h.add b from to
+    )
 
     // Server Certificate.
     cert-hdr := read-header_ hs-reader_
@@ -371,14 +380,21 @@ class Tls12ClientHandshake_:
       certificate-requested = true
       client-certificate := config_.client-certificate
       if client-certificate:
-        client-scheme = client-certificate.select-tls12-scheme accepted --hash-bits=(aead.hash-size * 8)
-      next = read-header_ hs-reader_ --max-len=0
+        client-scheme = client-certificate.select-tls12-scheme accepted --preferred-hash-bits=(aead.hash-size * 8)
+      next = read-header_ hs-reader_ --expected-type=HS-SERVER-HELLO-DONE --max-len=0
     if next.msg-type != HS-SERVER-HELLO-DONE:
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected ServerHelloDone, got $next.msg-type")
     if next.body-len != 0:
       throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Non-empty ServerHelloDone")
     hs-reader_.sync-transcript
     skip-trailing-hello-requests_ hs-reader_ --record-reader=record-reader_
+
+    cv-hasher/crypto.Checksum? := null
+    if client-scheme:
+      bits := tls12-scheme-hash-bits_ client-scheme
+      if bits != aead.hash-size * 8:
+        cv-hasher = extra-hashers_.get (bits / 8)
+    extra-hashers_.clear
 
     eph/EcKeyPair := key-share
     own-eph/EcKeyPair? := null
@@ -399,6 +415,7 @@ class Tls12ClientHandshake_:
         certificates := client-scheme ? config_.client-certificate.certificates : []
         cert-message := encode-certificate-message_ certificates
         transcript_.add-transcript cert-message
+        if cv-hasher: cv-hasher.add cert-message
         flight.write cert-message
       client-point := encode-ecdh-key-share group eph
       cke-body := ByteArray (1 + client-point.size)
@@ -406,6 +423,7 @@ class Tls12ClientHandshake_:
       cke-body.replace 1 client-point
       cke := encode-handshake-message HS-CLIENT-KEY-EXCHANGE cke-body
       transcript_.add-transcript cke
+      if cv-hasher: cv-hasher.add cke
       flight.write cke
 
       if sh.extended-master-secret:
@@ -416,8 +434,10 @@ class Tls12ClientHandshake_:
 
       if client-scheme:
         // RFC 5246 Section 7.4.8: the signature covers all handshake messages
-        // so far, which is what the running transcript hash contains.
-        signature := config_.client-certificate.sign-tls12 client-scheme transcript_.transcript-hash
+        // so far.
+        cv-digest := cv-hasher ? cv-hasher.get : transcript_.transcript-hash
+        cv-hasher = null
+        signature := config_.client-certificate.sign-tls12 client-scheme cv-digest
         cv-body := ByteArray 4 + signature.size
         BIG-ENDIAN.put-uint16 cv-body 0 client-scheme
         BIG-ENDIAN.put-uint16 cv-body 2 signature.size
@@ -448,15 +468,19 @@ class Tls12ClientHandshake_:
 
       record-reader_.read-tls12-change-cipher-spec
       record-reader_.set-tls12-read-keys server-keys --explicit-nonce-size=suite_.explicit-nonce-size
+      record-reader_.allow-application-data = false
 
-      fin-reader := HandshakeReader:: read-encrypted-handshake-chunk_
+      fin-reader := HandshakeReader
+          (:: record-reader_.read-encrypted-handshake-slice --unexpected-eof-message="Unexpected EOF before server Finished")
+          --record-reader=record-reader_
       fin-hdr := read-header_ fin-reader --expected-type=HS-FINISHED --max-len=VERIFY-DATA-SIZE_
       if fin-hdr.body-len != VERIFY-DATA-SIZE_:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid server Finished length")
       server-verify := fin-reader.read-bytes VERIFY-DATA-SIZE_
-      skip-trailing-hello-requests_ fin-reader
+      skip-trailing-hello-requests_ fin-reader --record-reader=record-reader_
       if not constant-time-equals server-verify expected-server-verify:
         throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "Server Finished verify_data mismatch")
+      record-reader_.allow-application-data = true
       transcript_.drop-transcript
     finally:
       if own-eph: own-eph.private-key.der.fill 0
@@ -487,12 +511,14 @@ class Tls12ClientHandshake_:
       // Hash everything before the header, so that only a HelloRequest's
       // own bytes can be discarded below. The header may span records.
       reader.sync-transcript
-      hdr := reader.defer-transcript: parse-handshake-header reader --max-len=max-len
+      hdr := reader.defer-transcript: parse-handshake-header reader --max-len=(expected-type != null ? 0xff_ffff : max-len)
       if hdr.msg-type == HS-HELLO-REQUEST:
         skip-hello-request_ reader hdr
         continue
       if expected-type != null and hdr.msg-type != expected-type:
         throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected handshake type $expected-type, got $hdr.msg-type")
+      if hdr.body-len > max-len:
+        throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Handshake message exceeds maximum size $max-len")
       return hdr
 
   skip-hello-request_ reader/HandshakeReader hdr/HandshakeHeader -> none:
@@ -508,7 +534,9 @@ class Tls12ClientHandshake_:
     in the same record. Anything else there is an error.
   */
   skip-trailing-hello-requests_ reader/HandshakeReader --record-reader/RecordReader?=null -> none:
-    while reader.has-buffered-chunk or (record-reader and record-reader.has-buffered-plaintext-handshake):
+    while reader.has-buffered-chunk
+        or (record-reader and record-reader.has-buffered-plaintext-handshake)
+        or (record-reader and record-reader.has-buffered-encrypted-handshake):
       reader.sync-transcript
       // The body isn't read, so any declared size is fine here.
       hdr := reader.defer-transcript: parse-handshake-header reader --max-len=0xff_ffff
@@ -634,10 +662,14 @@ class Tls12ClientHandshake_:
     if not verified:
       throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "ServerKeyExchange signature invalid")
 
-  read-encrypted-handshake-chunk_ -> ByteArray?:
-    rec := record-reader_.read-encrypted
-    if not rec:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected EOF before server Finished")
-    if rec.content-type != RECORD-TYPE-HANDSHAKE:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted handshake record, got $rec.content-type")
-    return rec.read-all
+  static tls12-scheme-hash-bits_ scheme/int -> int:
+    if scheme == SIGNATURE-ECDSA-SECP256R1-SHA256 or scheme == SIGNATURE-RSA-PKCS1-SHA256
+        or scheme == SIGNATURE-RSA-PSS-RSAE-SHA256:
+      return 256
+    if scheme == SIGNATURE-ECDSA-SECP384R1-SHA384 or scheme == SIGNATURE-RSA-PKCS1-SHA384
+        or scheme == SIGNATURE-RSA-PSS-RSAE-SHA384:
+      return 384
+    if scheme == SIGNATURE-ECDSA-SECP521R1-SHA512 or scheme == SIGNATURE-RSA-PKCS1-SHA512
+        or scheme == SIGNATURE-RSA-PSS-RSAE-SHA512:
+      return 512
+    throw "UNSUPPORTED_SIGNATURE_SCHEME: $scheme"

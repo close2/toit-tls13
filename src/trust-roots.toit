@@ -2,7 +2,9 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
-import .x509 show TrustAnchor
+import io show BIG-ENDIAN
+
+import .x509 show SubjectIndexedTrustRoots TrustAnchor
 
 /**
 Curated compact Web PKI trust anchors `(subject-dn-der, spki-der)` extracted from
@@ -21,25 +23,47 @@ Each anchor is stored as: name length (1 byte), name (UTF-8), subject length
   (2 bytes, big endian), subject DER, SPKI length (2 bytes, big endian),
   SPKI DER.
 */
-class CompactTrustAnchorList_ extends List:
+class CompactTrustAnchorList_ extends List implements SubjectIndexedTrustRoots:
   data_/ByteArray
+  offsets_/ByteArray
   size/int
 
   constructor .data_:
     count := 0
-    each-entry_ data_: count++
+    pos := 0
+    while pos < data_.size:
+      pos = next-entry-pos_ data_ pos
+      count++
+    offsets := ByteArray (count * 2)
+    pos = 0
+    count.repeat: | i |
+      BIG-ENDIAN.put-uint16 offsets (i * 2) pos
+      pos = next-entry-pos_ data_ pos
+    offsets_ = offsets
     size = count
     super.from-subclass
 
   operator [] index/int -> TrustAnchor:
     if not 0 <= index < size: throw "OUT_OF_BOUNDS"
-    i := 0
-    each-entry_ data_: | anchor/TrustAnchor |
-      if i++ == index: return anchor
-    unreachable
+    return decode-at_ data_ (BIG-ENDIAN.uint16 offsets_ (index * 2))
 
   do [block] -> none:
-    each-entry_ data_ block
+    pos := 0
+    while pos < data_.size:
+      block.call (decode-at_ data_ pos)
+      pos = next-entry-pos_ data_ pos
+
+  do-with-subject-dn target-dn/ByteArray [block] -> none:
+    target-size := target-dn.size
+    pos := 0
+    while pos < data_.size:
+      name-end := pos + 1 + data_[pos]
+      dn-len := (data_[name-end] << 8) | data_[name-end + 1]
+      dn-start := name-end + 2
+      dn-end := dn-start + dn-len
+      if dn-len == target-size and data_[dn-start..dn-end] == target-dn:
+        block.call (decode-at_ data_ pos)
+      pos = dn-end + 2 + ((data_[dn-end] << 8) | data_[dn-end + 1])
 
   operator []= index/int value -> none:
     throw "READ_ONLY"
@@ -47,26 +71,29 @@ class CompactTrustAnchorList_ extends List:
   resize new-size -> none:
     throw "READ_ONLY"
 
+  fill --from/int=0 --to/int=size value -> none:
+    throw "READ_ONLY"
+
+  replace index/int source from/int=0 to/int=source.size -> none:
+    throw "READ_ONLY"
+
   copy from/int=0 to/int=size -> List:
     if not 0 <= from <= to <= size: throw "OUT_OF_BOUNDS"
-    result := []
-    i := 0
-    each-entry_ data_: | anchor |
-      if from <= i < to: result.add anchor
-      i++
-    return result
+    return List (to - from): this[from + it]
 
-  static each-entry_ data/ByteArray [block] -> none:
-    pos := 0
-    while pos < data.size:
-      name-end := pos + 1 + data[pos]
-      dn-end := name-end + 2 + ((data[name-end] << 8) | data[name-end + 1])
-      spki-end := dn-end + 2 + ((data[dn-end] << 8) | data[dn-end + 1])
-      block.call (TrustAnchor
-          --name=data[pos + 1..name-end].to-string
-          --subject-dn-der=data[name-end + 2..dn-end]
-          --spki-der=data[dn-end + 2..spki-end])
-      pos = spki-end
+  static next-entry-pos_ data/ByteArray pos/int -> int:
+    name-end := pos + 1 + data[pos]
+    dn-end := name-end + 2 + ((data[name-end] << 8) | data[name-end + 1])
+    return dn-end + 2 + ((data[dn-end] << 8) | data[dn-end + 1])
+
+  static decode-at_ data/ByteArray pos/int -> TrustAnchor:
+    name-end := pos + 1 + data[pos]
+    dn-end := name-end + 2 + ((data[name-end] << 8) | data[name-end + 1])
+    spki-end := dn-end + 2 + ((data[dn-end] << 8) | data[dn-end + 1])
+    return TrustAnchor
+        --name=data[pos + 1..name-end].to-string
+        --subject-dn-der=data[name-end + 2..dn-end]
+        --spki-der=data[dn-end + 2..spki-end]
 
 WEB-PKI-TRUST-ANCHOR-DATA_ ::= #[
   // Amazon Root CA 1

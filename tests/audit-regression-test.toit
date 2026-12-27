@@ -9,6 +9,7 @@ Regression tests for the toit-tls13 security, memory, and reliability audit
 
 import crypto
 import crypto.ec show EcKey EcKeyPair
+import crypto.rsa show RsaKey
 import expect show *
 import io
 import io show BIG-ENDIAN
@@ -16,6 +17,7 @@ import monitor
 import net
 import net.tcp
 
+import ..src.certificate show CERTIFICATE-VERIFY-PAD
 import ..src.constants
 import ..src.der
 import ..src.handshake-codec
@@ -24,6 +26,7 @@ import ..src.record
 import ..src.rsa-pss
 import ..src.ticket
 import ..src.tls13
+import ..src.trust-roots show WEB-PKI-TRUST-ANCHORS
 import ..src.x509
 import .test-helpers
 
@@ -38,6 +41,7 @@ main:
   test-m1-max-fragment-length
   test-cork-out-flush
   test-client-negative-handshakes
+  test-audit-round2-fixes
   print "audit-regression-test: ALL PASSED"
 
 // ---------------------------------------------------------------------------
@@ -48,8 +52,9 @@ class OneShotTcpServer_ implements tcp.ServerSocket:
 
   constructor .sock_:
 
-  accept -> tcp.Socket?:
+  accept -> tcp.Socket:
     s := sock_
+    if not s: throw "NOT_CONNECTED"
     sock_ = null
     return s
 
@@ -1620,3 +1625,411 @@ test-client-negative-handshakes -> none:
     s-raw.close
     done.get
     c-tls.close
+
+// ---------------------------------------------------------------------------
+// Audit round 2 regressions (SEC-1..6, MEM-1..4, TOIT-1..6, FUNC-1..5).
+
+test-audit-round2-fixes -> none:
+  test-round2-crypto-and-key-lifecycle_
+  test-round2-record-and-handshake-hardening_
+  test-round2-memory-and-trust-roots_
+  test-round2-socket-and-config_
+
+der-wrap-tlv_ tag/int content/ByteArray -> ByteArray:
+  len-bytes/ByteArray := ?
+  if content.size < 0x80:
+    len-bytes = #[content.size]
+  else if content.size < 0x100:
+    len-bytes = #[0x81, content.size]
+  else:
+    len-bytes = #[0x82, (content.size >> 8) & 0xff, content.size & 0xff]
+  out := ByteArray (1 + len-bytes.size + content.size)
+  out[0] = tag
+  out.replace 1 len-bytes
+  out.replace (1 + len-bytes.size) content
+  return out
+
+der-int_ magnitude/ByteArray -> ByteArray:
+  // Strip redundant leading zeros, then prepend 0x00 if high bit set.
+  start := 0
+  while start < magnitude.size - 1 and magnitude[start] == 0: start++
+  body := magnitude[start..]
+  if (body[0] & 0x80) != 0:
+    body = #[0x00] + body
+  return der-wrap-tlv_ 0x02 body
+
+build-pkcs1_ n/ByteArray e/ByteArray p/ByteArray q/ByteArray dp/ByteArray dq/ByteArray qinv/ByteArray trailing/ByteArray -> ByteArray:
+  body := (der-int_ #[0]) + (der-int_ n) + (der-int_ e) + (der-int_ #[1]) +
+      (der-int_ p) + (der-int_ q) + (der-int_ dp) + (der-int_ dq) + (der-int_ qinv) + trailing
+  return der-wrap-tlv_ 0x30 body
+
+test-round2-crypto-and-key-lifecycle_ -> none:
+  // SEC-1 & SEC-6: Repeated ClientCertificate RSA-PSS signing exercises blinding
+  // seed + (vf_, vi_) squaring cache, and clear zeroes key material.
+  rsa-kp := RsaKey.generate --bits=2048
+  priv-der := rsa-kp.private-key.der
+  pub-der := rsa-kp.public-key.der
+  // Build a minimal valid PKCS#1 RSAPrivateKey copy for corruption tests.
+  parsed-rsa := RsaPrivateKey.parse priv-der
+  expect (parsed-rsa.mod-bits == 2048)
+
+  msg := ByteArray 48: (it * 5 + 3) & 0xff
+  3.repeat:
+    sig := sign-rsa-pss-with-key parsed-rsa msg --hash-bits=384
+    expect (verify-rsa-pss pub-der msg sig --hash-bits=384)
+  parsed-rsa.clear
+  expect (parsed-rsa.modulus.every: it == 0)
+  expect (parsed-rsa.p.every: it == 0)
+
+  // RsaPrivateKey.parse rejects trailing bytes, wrong p*q != n, even modulus, oversized e.
+  fresh := RsaPrivateKey.parse priv-der
+  bad-q := fresh.q.copy
+  bad-q[bad-q.size - 1] ^= 0x02  // keep odd, break p*q == n
+  expect-throws-prefix "INVALID_RSA_PRIVATE_KEY":
+    RsaPrivateKey.parse (build-pkcs1_ fresh.modulus fresh.exponent fresh.p bad-q fresh.dp fresh.dq fresh.q-inv #[])
+  even-n := fresh.modulus.copy
+  even-n[even-n.size - 1] &= 0xfe
+  expect-throws-prefix "INVALID_RSA_PRIVATE_KEY":
+    RsaPrivateKey.parse (build-pkcs1_ even-n fresh.exponent fresh.p fresh.q fresh.dp fresh.dq fresh.q-inv #[])
+  expect-throws-prefix "INVALID_RSA_PRIVATE_KEY":
+    RsaPrivateKey.parse (build-pkcs1_ fresh.modulus #[0x04, 0x00, 0x01] fresh.p fresh.q fresh.dp fresh.dq fresh.q-inv #[])
+  expect-throws-prefix "INVALID_RSA_PRIVATE_KEY":
+    RsaPrivateKey.parse (build-pkcs1_ fresh.modulus fresh.exponent fresh.p fresh.q fresh.dp fresh.dq fresh.q-inv (der-int_ #[1]))
+  // Corrupted q-inv fails rsa-private-key-matches-spki trial CRT check.
+  bad-qinv := fresh.q-inv.copy
+  bad-qinv[bad-qinv.size - 1] ^= 0x01
+  bad-crt-der := build-pkcs1_ fresh.modulus fresh.exponent fresh.p fresh.q fresh.dp fresh.dq bad-qinv #[]
+  expect-not (rsa-private-key-matches-spki bad-crt-der pub-der)
+  fresh.clear
+
+  // SEC-6: CertificateChain.clear, ClientCertificate.clear, TicketSealer.close, ServerConfig.close.
+  bundle := make-server-cert-and-anchor
+  chain := bundle[0] as CertificateChain
+  srv-cfg := ServerConfig --certificate=chain
+  expect-not (chain.private-key.der.every: it == 0)
+  chain.clear
+  expect (chain.private-key.der.every: it == 0)
+  sealer := TicketSealer
+  t-before := sealer.seal --cipher-suite-id=TLS-AES-256-GCM-SHA384.id --resumption-psk=(ByteArray 48: 0x33)
+  sealer.close
+  expect-null (sealer.open t-before --max-lifetime=(Duration --m=5))
+  srv-cfg.close
+
+  c-kp := EcKeyPair.generate --curve=EcKey.CURVE-SECP256R1
+  c-cert := make-test-certificate --subject-key=c-kp --dns-names=["client.local"]
+  client-cert := ClientCertificate --certificates=[c-cert] --private-key=c-kp.private-key
+  client-cert.clear
+  expect ((client-cert.private-key as EcKey).der.every: it == 0)
+
+  // SEC-6: Length-prefixed TicketSealer.binding prevents delimiter collisions.
+  b1 := TicketSealer.binding --server-name="a\x00\x01b" --alpn=null
+  b2 := TicketSealer.binding --server-name="a" --alpn="b"
+  expect b1 != b2
+
+  // SEC-6: Empty-hostname ticket is never selected for resumption.
+  empty-host-ticket := ClientSessionTicket
+      --server-name=""
+      --suite=TLS-AES-128-GCM-SHA256
+      --ticket=#[1, 2, 3]
+      --psk=(ByteArray 32: 0x55)
+      --ticket-age-add=0
+      --lifetime-s=300
+  cfg-empty-ticket := ClientConfig --trust-roots=[] --spki-pins=[ByteArray 32: 1] --no-verify-hostname --session-ticket=empty-host-ticket
+  pair-t := TestSocket.pair
+  c-t := Socket.client (pair-t[0] as TestSocket) --config=cfg-empty-ticket --server-name=""
+  done-t := monitor.Latch
+  task:: done-t.set (catch: c-t.handshake)
+  ch-t := parse-raw-client-hello_ (read-client-hello-raw_ (pair-t[1] as TestSocket))
+  expect-not (ch-t.extensions.contains EXT-PRE-SHARED-KEY)
+  (pair-t[1] as TestSocket).close
+  done-t.get
+  c-t.close
+
+  // TOIT-3 & MEM-4: Non-ASCII UTF-8 in PEM body fails cleanly with INVALID_PEM.
+  expect-throws-prefix "INVALID_PEM":
+    parse-pem-certificates "-----BEGIN CERTIFICATE-----\nŁAAA\n-----END CERTIFICATE-----\n"
+
+test-round2-record-and-handshake-hardening_ -> none:
+  bundle := make-server-cert-and-anchor
+  chain := bundle[0] as CertificateChain
+  anchor := bundle[1] as TrustAnchor
+  leaf-key := bundle[2] as EcKeyPair
+  leaf-der := bundle[3] as ByteArray
+  srv-cfg := ServerConfig --certificate=chain --enable-resumption=false
+  cli-cfg := ClientConfig --trust-roots=[anchor] --preferred-groups=[GROUP-SECP384R1] --cipher-suites=[TLS-AES-128-GCM-SHA256]
+
+  // SEC-2: 0-byte encrypted application_data record rejected during TLS 1.3 handshake.
+  expect-alert ALERT-UNEXPECTED-MESSAGE:
+    pair := TestSocket.pair
+    c-raw := pair[0] as TestSocket
+    s-raw := pair[1] as TestSocket
+    c-tls := Socket.client c-raw --config=cli-cfg --server-name="test.local"
+    done := monitor.Latch
+    task::
+      e := catch: c-tls.handshake
+      done.set e
+    suite := TLS-AES-128-GCM-SHA256
+    ch := parse-raw-client-hello_ (read-client-hello-raw_ s-raw)
+    s-eph := generate-ecdh-key-pair GROUP-SECP384R1
+    sh := build-raw-server-hello_
+        --random=(crypto.random --size=32)
+        --session-id=ch.session-id
+        --suite-id=suite.id
+        --extensions=[ext-supported-versions-13_, ext-key-share-server_ GROUP-SECP384R1 (encode-ecdh-key-share GROUP-SECP384R1 s-eph)]
+    rw := RecordWriter s-raw.out suite
+    rw.write-plaintext-handshake sh
+    ks := KeySchedule suite
+    ks.add-transcript ch.raw-bytes
+    ks.add-transcript sh
+    shared := compute-ecdh-shared-secret GROUP-SECP384R1 s-eph.private-key (ch.key-shares[GROUP-SECP384R1] as ByteArray)
+    hs := ks.derive-handshake-secrets --early-secret=(ks.derive-early-secret) --shared-secret=shared --server-hello-transcript-hash=ks.transcript-hash
+    rw.set-write-keys (TrafficKeys.from-secret suite hs.server-traffic-secret)
+    ee := build-raw-encrypted-extensions_ []
+    rw.write-encrypted ee --content-type=RECORD-TYPE-HANDSHAKE
+    // Encrypt a 0-byte inner application_data record (inner plaintext = #[23]).
+    inner := #[RECORD-TYPE-APPLICATION-DATA]
+    wire-len := inner.size + suite.tag-size
+    hdr := #[RECORD-TYPE-APPLICATION-DATA, 3, 3, 0, wire-len]
+    // Advance nonce by 1 to match the EE record written above.
+    tmp-keys := TrafficKeys.from-secret suite hs.server-traffic-secret
+    tmp-keys.next-nonce
+    enc := suite.new-encryptor tmp-keys.key tmp-keys.next-nonce
+    ct := enc.encrypt inner --authenticated-data=hdr
+    s-raw.out.write hdr
+    s-raw.out.write ct
+    err := done.get
+    c-tls.close
+    if err: throw err
+
+  // SEC-3: Interleaved ChangeCipherSpec inside fragmented ClientHello rejected.
+  pair-ccs := TestSocket.pair
+  c-ccs := pair-ccs[0] as TestSocket
+  s-ccs := pair-ccs[1] as TestSocket
+  s-tls-ccs := wrap-server-socket_ s-ccs srv-cfg
+  rw-ccs := RecordWriter c-ccs.out TLS-AES-256-GCM-SHA384
+  rw-ccs.write-plaintext-handshake #[HS-CLIENT-HELLO, 0, 0, 40, 0x03, 0x03]
+  rw-ccs.write-change-cipher-spec
+  rw-ccs.write-plaintext-handshake (ByteArray 38)
+  expect-alert ALERT-UNEXPECTED-MESSAGE: s-tls-ccs.in.read
+  c-ccs.close
+
+  // SEC-3: Interleaved warning alert inside fragmented ClientHello rejected.
+  pair-wa := TestSocket.pair
+  c-wa := pair-wa[0] as TestSocket
+  s-wa := pair-wa[1] as TestSocket
+  s-tls-wa := wrap-server-socket_ s-wa srv-cfg
+  rw-wa := RecordWriter c-wa.out TLS-AES-256-GCM-SHA384
+  rw-wa.write-plaintext-handshake #[HS-CLIENT-HELLO, 0, 0, 40, 0x03, 0x03]
+  rw-wa.write-plaintext-alert ALERT-LEVEL-WARNING ALERT-USER-CANCELED
+  rw-wa.write-plaintext-handshake (ByteArray 38)
+  expect-alert ALERT-UNEXPECTED-MESSAGE: s-tls-wa.in.read
+  c-wa.close
+
+  // SEC-4: Invalid alert level (0xff) with close_notify throws illegal_parameter (not from-peer).
+  pair-lvl := TestSocket.pair
+  c-lvl := pair-lvl[0] as TestSocket
+  s-lvl := pair-lvl[1] as TestSocket
+  r-lvl := RecordReader s-lvl.in TLS-AES-256-GCM-SHA384
+  c-lvl.out.write #[RECORD-TYPE-ALERT, 3, 3, 0, 2, 0xff, ALERT-CLOSE-NOTIFY]
+  err-lvl := catch: r-lvl.read-plaintext-handshake-chunk
+  expect (err-lvl is TlsAlertException)
+  expect-equals ALERT-ILLEGAL-PARAMETER (err-lvl as TlsAlertException).description
+  expect-not (err-lvl as TlsAlertException).from-peer
+  c-lvl.close
+  s-lvl.close
+
+  // SEC-4: Pre-handshake plaintext close_notify returns null cleanly without fatal alert.
+  pair-cn := TestSocket.pair
+  c-cn := pair-cn[0] as TestSocket
+  s-cn := pair-cn[1] as TestSocket
+  c-cn.record-writes = false
+  s-cn.record-writes = true
+  s-tls-cn := wrap-server-socket_ s-cn srv-cfg
+  (RecordWriter c-cn.out TLS-AES-256-GCM-SHA384).write-plaintext-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+  expect-null s-tls-cn.in.read
+  expect-not s-tls-cn.received-close-notify
+  expect-equals 0 s-cn.recorded-writes.size
+  c-cn.close
+
+  // SEC-5: Control-record flood counter rejects > MAX-CONTROL-RECORDS_.
+  pair-cnt := TestSocket.pair
+  rr-cnt := RecordReader (pair-cnt[0] as TestSocket).in TLS-AES-128-GCM-SHA256
+  16.repeat: rr-cnt.note-control-record
+  expect-alert ALERT-UNEXPECTED-MESSAGE: rr-cnt.note-control-record
+  (pair-cnt[0] as TestSocket).close
+  (pair-cnt[1] as TestSocket).close
+
+  // FUNC-1: Coalesced NewSessionTicket + KeyUpdate ending at record boundary succeeds,
+  // while trailing bytes after KeyUpdate still fail.
+  res-cfg := ClientConfig
+      --trust-roots=[anchor]
+      --preferred-groups=[GROUP-SECP384R1]
+      --cipher-suites=[TLS-AES-128-GCM-SHA256]
+      --on-session-ticket=(:: | _ | null)
+  pair-ku := TestSocket.pair
+  c-ku := pair-ku[0] as TestSocket
+  s-ku := pair-ku[1] as TestSocket
+  c-tls-ku := Socket.client c-ku --config=res-cfg --server-name="test.local"
+  s-done-ku := monitor.Latch
+  task::
+    s-err := catch:
+      suite := TLS-AES-128-GCM-SHA256
+      ch := parse-raw-client-hello_ (read-client-hello-raw_ s-ku)
+      s-eph := generate-ecdh-key-pair GROUP-SECP384R1
+      sh := build-raw-server-hello_
+          --random=(crypto.random --size=32)
+          --session-id=ch.session-id
+          --suite-id=suite.id
+          --extensions=[ext-supported-versions-13_, ext-key-share-server_ GROUP-SECP384R1 (encode-ecdh-key-share GROUP-SECP384R1 s-eph)]
+      rw := RecordWriter s-ku.out suite
+      rr := RecordReader s-ku.in suite
+      rr.allow-ccs = true
+      rw.write-plaintext-handshake sh
+      ks := KeySchedule suite
+      ks.add-transcript ch.raw-bytes
+      ks.add-transcript sh
+      shared := compute-ecdh-shared-secret GROUP-SECP384R1 s-eph.private-key (ch.key-shares[GROUP-SECP384R1] as ByteArray)
+      hs := ks.derive-handshake-secrets --early-secret=(ks.derive-early-secret) --shared-secret=shared --server-hello-transcript-hash=ks.transcript-hash
+      rw.set-write-keys (TrafficKeys.from-secret suite hs.server-traffic-secret)
+      rr.set-read-keys (TrafficKeys.from-secret suite hs.client-traffic-secret)
+      ee := build-raw-encrypted-extensions_ []
+      cert-msg := build-raw-certificate_ [leaf-der]
+      ks.add-transcript ee
+      ks.add-transcript cert-msg
+      cert-hash := ks.transcript-hash
+      ctx := "TLS 1.3, server CertificateVerify".to-byte-array
+      signed := ByteArray (64 + ctx.size + 1 + cert-hash.size)
+      signed.replace 0 CERTIFICATE-VERIFY-PAD
+      signed.replace 64 ctx
+      signed.replace (64 + ctx.size + 1) cert-hash
+      sig := leaf-key.private-key.sign signed --hash=EcKey.SHA-384
+      cv := build-certificate-verify --signature-scheme=SIGNATURE-ECDSA-SECP384R1-SHA384 --signature=sig
+      ks.add-transcript cv
+      s-fin := build-finished (ks.compute-finished-verify-data --base-key=hs.server-traffic-secret --transcript-hash=ks.transcript-hash)
+      ks.add-transcript s-fin
+      rw.write-encrypted (ee + cert-msg + cv + s-fin) --content-type=RECORD-TYPE-HANDSHAKE
+      app := ks.derive-application-secrets --handshake-secret=hs.handshake-secret --server-finished-transcript-hash=ks.transcript-hash
+      rw.set-write-keys (TrafficKeys.from-secret suite app.server-traffic-secret)
+      // Read client Finished.
+      rr.read-encrypted
+      rr.set-read-keys (TrafficKeys.from-secret suite app.client-traffic-secret)
+      // Coalesce NewSessionTicket + KeyUpdate in ONE record!
+      nst := build-new-session-ticket --lifetime-seconds=60 --age-add=1 --nonce=#[1, 2] --ticket=(ByteArray 16: 0xaa)
+      ku := build-key-update --request-update=false
+      rw.write-encrypted (nst + ku) --content-type=RECORD-TYPE-HANDSHAKE
+      next-secret := ks.derive-next-application-secret app.server-traffic-secret
+      rw.set-write-keys (TrafficKeys.from-secret suite next-secret)
+      rw.write-encrypted "after-coalesced-ku".to-byte-array
+      rw.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+    s-done-ku.set s-err
+  c-tls-ku.handshake
+  expect-equals "after-coalesced-ku" c-tls-ku.in.read-all.to-string
+  expect-null s-done-ku.get
+  c-tls-ku.close
+  s-ku.close
+
+test-round2-memory-and-trust-roots_ -> none:
+  // MEM-1: Multi-KB single-chunk record decrypts across 512-byte slices and
+  // outbound writer reuses ping-pong scratch buffers across multiple records.
+  suite := TLS-AES-256-GCM-SHA384
+  wire-buf := io.Buffer
+  rw := RecordWriter wire-buf suite --max-plaintext-size=2048
+  keys-w := TrafficKeys --key=(ByteArray 32: 0x11) --iv=(ByteArray 12: 0x22)
+  keys-r := TrafficKeys --key=(ByteArray 32: 0x11) --iv=(ByteArray 12: 0x22)
+  rw.set-write-keys keys-w
+  payload := ByteArray 5000: (it * 29 + 1) & 0xff
+  rw.write-encrypted payload
+  rw.write-alert ALERT-LEVEL-WARNING ALERT-CLOSE-NOTIFY
+  wire := wire-buf.bytes
+  // Feed wire as a single chunk into RecordReader.
+  rr := RecordReader (io.Reader wire) suite
+  rr.set-read-keys keys-r
+  got := io.Buffer
+  while rec := rr.read-encrypted:
+    got.write rec.read-all
+  expect-equals payload got.bytes
+  rw.close
+  rr.close
+
+  // TOIT-5 & MEM-3: CompactTrustAnchorList_ O(1) indexing, read-only enforcement,
+  // and SubjectIndexedTrustRoots lookup.
+  expect WEB-PKI-TRUST-ANCHORS.size >= 25
+  first-anchor := WEB-PKI-TRUST-ANCHORS[0]
+  last-anchor := WEB-PKI-TRUST-ANCHORS[WEB-PKI-TRUST-ANCHORS.size - 1]
+  expect-not first-anchor.name.is-empty
+  expect-not last-anchor.name.is-empty
+  expect-throws-prefix "READ_ONLY": WEB-PKI-TRUST-ANCHORS.fill first-anchor
+  expect-throws-prefix "READ_ONLY": WEB-PKI-TRUST-ANCHORS.replace 0 [first-anchor]
+  seen-count := 0
+  WEB-PKI-TRUST-ANCHORS.do --reversed: seen-count++
+  expect-equals WEB-PKI-TRUST-ANCHORS.size seen-count
+  matched := 0
+  (WEB-PKI-TRUST-ANCHORS as SubjectIndexedTrustRoots).do-with-subject-dn last-anchor.subject-dn-der: | a/TrustAnchor |
+    if a.spki-der == last-anchor.spki-der: matched++
+  expect-equals 1 matched
+
+test-round2-socket-and-config_ -> none:
+  bundle := make-server-cert-and-anchor
+  chain := bundle[0] as CertificateChain
+  anchor := bundle[1] as TrustAnchor
+  srv-cfg := ServerConfig --certificate=chain --record-size-limit=512 --enable-resumption=false
+  cli-cfg := ClientConfig --trust-roots=[anchor]
+
+  // TOIT-1: ServerSocket.accept throws NOT_CONNECTED when closed.
+  closed-srv := ServerSocket (OneShotTcpServer_ null) srv-cfg
+  expect-throws-prefix "NOT_CONNECTED": closed-srv.accept
+  closed-srv.close
+  expect-throws-prefix "NOT_CONNECTED": closed-srv.accept
+
+  // TOIT-6: Exported alert constants and SUPPORTED-TLS12-SIGNATURE-SCHEMES.
+  expect-equals 90 ALERT-USER-CANCELED
+  expect-equals 112 ALERT-UNRECOGNIZED-NAME
+  expect-equals 116 ALERT-CERTIFICATE-REQUIRED
+  expect (SUPPORTED-TLS12-SIGNATURE-SCHEMES.contains SIGNATURE-RSA-PKCS1-SHA256)
+
+  // FUNC-4: Client requires server-name when verify-hostname=true and validates SNI syntax.
+  p-sni := TestSocket.pair
+  expect-throws-prefix "INVALID_ARGUMENT":
+    Socket.client (p-sni[0] as TestSocket) --config=cli-cfg
+  expect-throws-prefix "INVALID_ARGUMENT":
+    Socket.client (p-sni[0] as TestSocket) --config=cli-cfg --server-name="bad host!"
+  (p-sni[0] as TestSocket).close
+  (p-sni[1] as TestSocket).close
+
+  // FUNC-5: Config validation checks.
+  expect-throws-prefix "INVALID_ARGUMENT":
+    ServerConfig --certificate=chain --alpn-protocols=[""]
+  expect-throws-prefix "INVALID_ARGUMENT":
+    ServerConfig --certificate=chain --cipher-suites=["not-a-suite"]
+  expect-throws-prefix "INVALID_ARGUMENT":
+    ClientConfig --trust-roots=["not-an-anchor"]
+
+  // FUNC-3, TOIT-2, TOIT-6, FUNC-5 (server outbound record-size-limit):
+  pair := TestSocket.pair
+  c-raw := pair[0] as TestSocket
+  s-raw := pair[1] as TestSocket
+  c-tls := Socket.client c-raw --config=cli-cfg --server-name="test.local"
+  s-tls := wrap-server-socket_ s-raw srv-cfg
+  // Fresh Socket defaults to no-delay == true (uncorked).
+  expect c-tls.no-delay
+  expect s-tls.no-delay
+  // Setting no-delay = false before handshake persists after handshake.
+  c-tls.no-delay = false
+  expect-not c-tls.no-delay
+  s-done := monitor.Latch
+  task::
+    s-tls.handshake
+    // Server outbound mtu honors ServerConfig.record-size-limit (512 - 1 = 511).
+    expect (s-tls.mtu <= 511)
+    s-tls.out.write (ByteArray 1200: it & 0xff)
+    s-tls.out.close
+    s-done.set true
+  c-tls.handshake
+  expect-not c-tls.no-delay
+  expect-not c-raw.no-delay
+  expect (c-tls.mtu < c-raw.mtu)
+  // TOIT-2: socket.in.close stops subsequent reads immediately.
+  c-tls.in.close
+  expect-null c-tls.in.read
+  c-tls.close
+  s-done.get

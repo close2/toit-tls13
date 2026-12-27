@@ -320,13 +320,32 @@ sign-rsa-pss private-key-der/ByteArray message/ByteArray --hash-bits/int -> Byte
   return sign-rsa-pss-digest private-key-der (hash-bytes_ hash-bits message) --hash-bits=hash-bits
 
 /**
+Variant of $sign-rsa-pss reusing a pre-parsed $key and its blinding state.
+*/
+sign-rsa-pss-with-key key/RsaPrivateKey message/ByteArray --hash-bits/int -> ByteArray:
+  if (hash-byte-length_ hash-bits) < 0: throw "UNSUPPORTED_HASH_BITS: $hash-bits"
+  return sign-rsa-pss-digest-with-key key (hash-bytes_ hash-bits message) --hash-bits=hash-bits
+
+/**
 Variant of $sign-rsa-pss that takes the $digest (`Hash(M)`) of the message.
 */
 sign-rsa-pss-digest private-key-der/ByteArray digest/ByteArray --hash-bits/int -> ByteArray:
   h-len := hash-byte-length_ hash-bits
   if h-len < 0: throw "UNSUPPORTED_HASH_BITS: $hash-bits"
   if digest.size != h-len: throw "INVALID_ARGUMENT: digest size"
-  key := RsaPrivateKey_.parse private-key-der
+  key := RsaPrivateKey.parse private-key-der
+  try:
+    return sign-rsa-pss-digest-with-key key digest --hash-bits=hash-bits
+  finally:
+    key.clear
+
+/**
+Variant of $sign-rsa-pss-digest reusing a pre-parsed $key and its blinding state.
+*/
+sign-rsa-pss-digest-with-key key/RsaPrivateKey digest/ByteArray --hash-bits/int -> ByteArray:
+  h-len := hash-byte-length_ hash-bits
+  if h-len < 0: throw "UNSUPPORTED_HASH_BITS: $hash-bits"
+  if digest.size != h-len: throw "INVALID_ARGUMENT: digest size"
   em := emsa-pss-encode_ digest (key.mod-bits - 1) hash-bits (crypto.random --size=h-len)
   m := ByteArray key.modulus.size
   m.replace (m.size - em.size) em
@@ -365,7 +384,9 @@ emsa-pss-encode_ m-hash/ByteArray em-bits/int hash-bits/int salt/ByteArray -> By
 An RSA private key with the CRT parameters of a PKCS#1 `RSAPrivateKey`
   (RFC 8017 Appendix A.1.2).
 */
-class RsaPrivateKey_:
+class RsaPrivateKey:
+  static MAX-BLINDING-USES_ ::= 32
+
   modulus/ByteArray
   exponent/ByteArray
   p/ByteArray
@@ -375,11 +396,15 @@ class RsaPrivateKey_:
   q-inv/ByteArray
   mod-bits/int
 
+  vf_/bignum.Bignum? := null
+  vi_/bignum.Bignum? := null
+  blinding-uses_/int := 0
+
   constructor --.modulus --.exponent --.p --.q --.dp --.dq --.q-inv:
     mod-bits = (RsaPublicKey modulus exponent).mod-bits
 
-  static parse der/ByteArray -> RsaPrivateKey_:
-    key/RsaPrivateKey_? := null
+  static parse der/ByteArray -> RsaPrivateKey:
+    key/RsaPrivateKey? := null
     err := catch --unwind=(: is-unrecoverable-error it):
       seq := read-sequence_ der
       version := seq.read-integer-bytes
@@ -388,21 +413,47 @@ class RsaPrivateKey_:
         if version != #[0]: throw "UNSUPPORTED_PKCS8_VERSION"
         alg := seq.read-child 0x30
         if alg.read-oid != OID-RSA-ENCRYPTION: throw "NOT_RSA"
+        if alg.has-more:
+          if alg.read-raw-tlv != DER-NULL or alg.has-more:
+            throw "INVALID_RSA_PARAMS"
         seq = read-sequence_ (seq.read-value 0x04)
         version = seq.read-integer-bytes
       // Only two-prime keys (version 0) are supported.
       if version != #[0]: throw "UNSUPPORTED_RSA_KEY_VERSION"
-      n := seq.read-integer-bytes
-      e := seq.read-integer-bytes
+      n := seq.read-integer-bytes.copy
+      e := seq.read-integer-bytes.copy
       seq.skip 0x02  // The private exponent; the CRT parameters are used instead.
-      key = RsaPrivateKey_
+      p := seq.read-integer-bytes.copy
+      q := seq.read-integer-bytes.copy
+      dp := seq.read-integer-bytes.copy
+      dq := seq.read-integer-bytes.copy
+      q-inv := seq.read-integer-bytes.copy
+      if seq.has-more: throw "TRAILING"
+
+      if n.size < 256 or n.size > 512: throw "RSA_UNSUPPORTED_SIZE"
+      if (n[n.size - 1] & 1) == 0: throw "RSA_EVEN_MODULUS"
+      if e.is-empty or e.size > 3: throw "RSA_EXPONENT_TOO_LARGE"
+      e-value := 0
+      e.do: e-value = (e-value << 8) | it
+      if e-value > MAX-RSA-PUBLIC-EXPONENT: throw "RSA_EXPONENT_TOO_LARGE"
+      if (e-value & 1) == 0: throw "RSA_EVEN_EXPONENT"
+      if e-value < 3: throw "RSA_EXPONENT_TOO_SMALL"
+
+      if p.is-empty or (p[p.size - 1] & 1) == 0: throw "RSA_INVALID_PRIME"
+      if q.is-empty or (q[q.size - 1] & 1) == 0: throw "RSA_INVALID_PRIME"
+      p-bn := bn_ p
+      q-bn := bn_ q
+      if p-bn == 1 or q-bn == 1: throw "RSA_INVALID_PRIME"
+      if p-bn * q-bn != (bn_ n): throw "RSA_PQ_MISMATCH"
+
+      key = RsaPrivateKey
           --modulus=n
           --exponent=e
-          --p=seq.read-integer-bytes
-          --q=seq.read-integer-bytes
-          --dp=seq.read-integer-bytes
-          --dq=seq.read-integer-bytes
-          --q-inv=seq.read-integer-bytes
+          --p=p
+          --q=q
+          --dp=dp
+          --dq=dq
+          --q-inv=q-inv
       if key.mod-bits < 2048 or key.mod-bits > 4096: throw "RSA_UNSUPPORTED_SIZE"
     if err: throw "INVALID_RSA_PRIVATE_KEY: $err"
     return key
@@ -412,6 +463,21 @@ class RsaPrivateKey_:
     seq := root.read-child 0x30
     if root.has-more: throw "TRAILING"
     return seq
+
+  /**
+  Zeroes all stored private key material and drops cached blinding values.
+  */
+  clear -> none:
+    modulus.fill 0
+    exponent.fill 0
+    p.fill 0
+    q.fill 0
+    dp.fill 0
+    dq.fill 0
+    q-inv.fill 0
+    vf_ = null
+    vi_ = null
+    blinding-uses_ = 0
 
   /**
   Computes `m^d mod n` for the $m-bytes (smaller than the modulus) with the
@@ -429,11 +495,10 @@ class RsaPrivateKey_:
     m := bn_ m-bytes
 
     // Base blinding: sign m * r^e, then multiply the result by r^-1.
-    r := (bn_ (crypto.random --size=modulus.size)) % n
-    if r == 0: r = bn_ #[2]
-    blinded := (m * (bignum.mod-exp r e n)) % n
-    // r^-1 mod p is r^(p-2) mod p (Fermat), likewise for q.
-    r-inv := crt_ (bignum.mod-exp (r % p-bn) (p-bn - 2) p-bn) (bignum.mod-exp (r % q-bn) (q-bn - 2) q-bn)
+    pair := next-blinding-pair_ n e p-bn q-bn
+    vf := pair[0] as bignum.Bignum
+    r-inv := pair[1] as bignum.Bignum
+    blinded := (m * vf) % n
 
     // Exponent blinding: d_p + k * (p - 1) gives the same result mod p.
     dp-blinded := (bn_ dp) + (bn_ (crypto.random --size=8)) * (p-bn - 1)
@@ -444,6 +509,35 @@ class RsaPrivateKey_:
 
     if not (bignum.mod-exp s e n) == m: throw "RSA_SIGNATURE_CHECK_FAILED"
     return bn-to-bytes_ s modulus.size
+
+  next-blinding-pair_ n/bignum.Bignum e/bignum.Bignum p-bn/bignum.Bignum q-bn/bignum.Bignum -> List:
+    if vf_ != null and vi_ != null and blinding-uses_ < MAX-BLINDING-USES_:
+      vf := (vf_ * vf_) % n
+      vi := (vi_ * vi_) % n
+      if not vf == 0 and not vf == 1:
+        vf_ = vf
+        vi_ = vi
+        blinding-uses_++
+        return [vf, vi]
+
+    r/bignum.Bignum := ?
+    while true:
+      r = (bn_ (crypto.random --size=modulus.size)) % n
+      if not r == 0 and not r == 1 and not (r % p-bn) == 0 and not (r % q-bn) == 0:
+        break
+    vf := bignum.mod-exp r e n
+    // r^-1 mod p is r^(p-2) mod p (Fermat), blinded with k*(p-1) so unblinded
+    // secret primes are never passed as exponents to non-constant-time mod-exp.
+    inv-exp-p := (p-bn - 2) + (bn_ (crypto.random --size=8)) * (p-bn - 1)
+    inv-exp-q := (q-bn - 2) + (bn_ (crypto.random --size=8)) * (q-bn - 1)
+    rp-inv := bignum.mod-exp (r % p-bn) inv-exp-p p-bn
+    rq-inv := bignum.mod-exp (r % q-bn) inv-exp-q q-bn
+    vi := crt_ rp-inv rq-inv
+    if not ((r * vi) % n) == 1: throw "INVALID_RSA_CRT_PARAMS"
+    vf_ = vf
+    vi_ = vi
+    blinding-uses_ = 1
+    return [vf, vi]
 
   /** Combines $a (mod p) and $b (mod q) into the value mod n (Garner). */
   crt_ a/bignum.Bignum b/bignum.Bignum -> bignum.Bignum:
@@ -460,5 +554,14 @@ Whether the RSA private key $private-key-der belongs to the public key in
 rsa-private-key-matches-spki private-key-der/ByteArray spki-der/ByteArray -> bool:
   public := RsaPublicKey.from-spki spki-der
   if not public: return false
-  private := RsaPrivateKey_.parse private-key-der
-  return private.modulus == public.modulus and private.exponent == public.exponent
+  private := RsaPrivateKey.parse private-key-der
+  try:
+    if private.modulus != public.modulus or private.exponent != public.exponent:
+      return false
+    probe := ByteArray public.modulus.size
+    probe[probe.size - 1] = 2
+    err := catch --unwind=(: is-unrecoverable-error it):
+      private.sign-raw probe
+    return err == null
+  finally:
+    private.clear

@@ -193,6 +193,10 @@ class ClientConfig:
       if size < 1 or size > MAX-ALPN-PROTO-LEN:
         throw "INVALID_ARGUMENT: ALPN protocol names must be 1..255 bytes"
     validate-spki-pins spki-pins
+    if handshake-timeout.in-us <= 0:
+      throw "INVALID_ARGUMENT: handshake-timeout must be positive"
+    if max-certificate-chain-size < 1 or max-certificate-chain-size > 0xff_ffff:
+      throw "INVALID_ARGUMENT: max-certificate-chain-size out of range"
     if record-size-limit == null or record-size-limit == 0:
       this.record-size-limit = null
     else if record-size-limit < 64 or record-size-limit > MAX-PLAINTEXT-SIZE:
@@ -202,6 +206,8 @@ class ClientConfig:
     if trust-roots == null:
       this.trust-roots = spki-pins.is-empty ? WEB-PKI-TRUST-ANCHORS : []
     else:
+      trust-roots.do:
+        if it is not TrustAnchor: throw "INVALID_ARGUMENT: trust-roots must contain TrustAnchor objects"
       this.trust-roots = trust-roots
     // With `--no-tls12` the compiler can drop the TLS 1.2 code.
     if not tls12:
@@ -255,6 +261,8 @@ class ClientHandshake_:
         tls12 := config.tls12
         transcript-suites := tls12 ? config.cipher-suites + tls12.aead-suites : config.cipher-suites
         collector := TranscriptCollector_ transcript-suites
+        if tls12 != null and config.client-certificate != null:
+          collector.ensure-all-sha2
         offered-signature-algorithms := config.signature-algorithms
         tls12-suite-ids/List? := null
         if tls12:
@@ -313,6 +321,7 @@ class ClientHandshake_:
                 throw (TlsAlertException.fatal ALERT-DECODE-ERROR "ServerHello transcript overflow")
               sh1-transcript.write b from to
             )
+            --record-reader=record-reader
         sh := parse-server-hello hs-reader1
             --allow-tls12=(tls12 != null)
             --offered-alpn=config.alpn-protocols
@@ -328,8 +337,13 @@ class ClientHandshake_:
           if early-secret:
             early-secret.fill 0
             early-secret = null
-          key-schedule = KeySchedule.from-hasher tls12-suite.aead (collector.take-hasher tls12-suite.aead.hash-size)
-          key-schedule.add-transcript sh1-transcript.bytes
+          keep-extra := config.client-certificate != null
+          key-schedule = KeySchedule.from-hasher tls12-suite.aead
+              (collector.take-hasher tls12-suite.aead.hash-size --drop-others=(not keep-extra))
+          sh1-bytes := sh1-transcript.bytes
+          key-schedule.add-transcript sh1-bytes
+          extra-hashers := keep-extra ? collector.take-remaining-hashers : {:}
+          extra-hashers.do: | _ h | h.add sh1-bytes
           record-reader.set-suite tls12-suite.aead
           record-writer.set-suite tls12-suite.aead
           return tls12.continue-client-handshake_
@@ -344,6 +358,7 @@ class ClientHandshake_:
               --transcript=key-schedule
               --key-share-group=initial-group
               --key-share=eph
+              --extra-hashers=extra-hashers
 
         record-reader.ignore-warning-alerts = false
         if hs-reader1.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
@@ -433,6 +448,7 @@ class ClientHandshake_:
                   throw (TlsAlertException.fatal ALERT-DECODE-ERROR "ServerHello2 transcript overflow")
                 sh2-transcript.write b from to
               )
+              --record-reader=record-reader
           sh = parse-server-hello hs-reader2
           if hs-reader2.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
             throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing data after ServerHello2")
@@ -465,10 +481,12 @@ class ClientHandshake_:
         record-reader.set-read-keys (TrafficKeys.from-secret suite hs-secrets.server-traffic-secret)
         record-writer.set-write-keys (TrafficKeys.from-secret suite hs-secrets.client-traffic-secret)
         record-reader.allow-plaintext-alerts = true
+        record-reader.allow-application-data = false
 
         hs-enc-reader := HandshakeReader
-            (:: read-encrypted-hs-chunk_ record-reader)
+            (:: record-reader.read-encrypted-handshake-slice --unexpected-eof-message="Unexpected EOF during server handshake flight")
             --transcript-sink=(:: | b from to | key-schedule.add-transcript b from to)
+            --record-reader=record-reader
 
         ee := parse-encrypted-extensions hs-enc-reader
             --offered-alpn=config.alpn-protocols
@@ -530,7 +548,7 @@ class ClientHandshake_:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid server Finished length")
         server-fin := hs-enc-reader.read-bytes fin-hdr.body-len
         hs-enc-reader.sync-transcript
-        if hs-enc-reader.has-buffered-chunk:
+        if hs-enc-reader.has-buffered-chunk or record-reader.has-buffered-encrypted-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes after server Finished")
 
         expected-server-fin := key-schedule.compute-finished-verify-data
@@ -541,6 +559,7 @@ class ClientHandshake_:
 
         record-reader.allow-ccs = false
         record-reader.allow-plaintext-alerts = false
+        record-reader.allow-application-data = true
 
         app-secrets = key-schedule.derive-application-secrets
             --handshake-secret=hs-secrets.handshake-secret
@@ -613,7 +632,7 @@ class ClientHandshake_:
         exc := exception.value
         if exc is TlsAlertException:
           alert := exc as TlsAlertException
-          if not alert.from-peer:
+          if not alert.from-peer and not record-reader.is-peer-closed:
             write-alert-best-effort record-writer ALERT-LEVEL-FATAL alert.description
         else if exc == DEADLINE-EXCEEDED-ERROR:
           write-alert-best-effort record-writer ALERT-LEVEL-FATAL ALERT-HANDSHAKE-FAILURE
@@ -646,14 +665,6 @@ class ClientHandshake_:
     key-schedule.add-transcript cv
     record-writer.write-handshake-flight cv
 
-  static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
-    rec := record-reader.read-encrypted
-    if not rec:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected EOF during server handshake flight")
-    if rec.content-type != RECORD-TYPE-HANDSHAKE:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted handshake record, got $rec.content-type")
-    return rec.read-all
-
   static find-suite_ suites/List suite-id/int -> CipherSuite?:
     suites.do: | item |
       s := item as CipherSuite
@@ -661,9 +672,10 @@ class ClientHandshake_:
     return null
 
   static select-ticket_ config/ClientConfig server-name/string -> ClientSessionTicket?:
+    if server-name.is-empty: return null
     t := config.session-ticket
     if not t: return null
-    if t.server-name != server-name or not t.is-valid: return null
+    if t.server-name.is-empty or t.server-name != server-name or not t.is-valid: return null
     if not (find-suite_ config.cipher-suites t.suite.id): return null
     return t
 
@@ -684,6 +696,13 @@ Connects a client TLS 1.3 $Socket over an already-connected $raw-socket.
 Runs lazily on the first `in.read`/`out.write` or eagerly via `Socket.handshake`.
 */
 open-client-socket raw-socket/tcp.Socket --server-name/string="" --config/ClientConfig=ClientConfig -> Socket:
+  if config.verify-hostname and server-name.is-empty:
+    throw "INVALID_ARGUMENT: server-name is required when verify-hostname is true"
+  if not server-name.is-empty and (parse-ip-literal server-name) == null:
+    host := server-name
+    if host.ends-with ".": host = host[..host.size - 1]
+    if host.is-empty or not (is-valid-sni-hostname host.to-byte-array):
+      throw "INVALID_ARGUMENT: invalid server-name '$server-name'"
   return Socket.with-handshake raw-socket (:: | sock _ |
     ClientHandshake_.perform sock server-name config
   )

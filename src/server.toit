@@ -83,6 +83,17 @@ class ServerConfig:
       --ticket-key/ByteArray?=null:
     if cipher-suites.is-empty:
       throw "INVALID_ARGUMENT: cipher-suites must not be empty"
+    cipher-suites.do:
+      if it is not CipherSuite: throw "INVALID_ARGUMENT: cipher-suites must contain CipherSuite objects"
+    alpn-protocols.do: | proto |
+      if proto is not string: throw "INVALID_ARGUMENT: alpn-protocols must contain strings"
+      size := (proto as string).size
+      if size < 1 or size > MAX-ALPN-PROTO-LEN:
+        throw "INVALID_ARGUMENT: ALPN protocol names must be 1..255 bytes"
+    if handshake-timeout.in-us <= 0:
+      throw "INVALID_ARGUMENT: handshake-timeout must be positive"
+    if ephemeral-key-ttl and ephemeral-key-ttl.in-us <= 0:
+      throw "INVALID_ARGUMENT: ephemeral-key-ttl must be positive"
     if max-concurrent-handshakes < 1:
       throw "INVALID_ARGUMENT: max-concurrent-handshakes must be >= 1"
     if max-pending-handshakes < 1:
@@ -138,6 +149,15 @@ class ServerConfig:
         --max-lifetime=ticket-lifetime
         --binding=(TicketSealer.binding --server-name=server-name --alpn=alpn)
 
+  /** Zeroes cached ephemeral key material and ticket sealing keys. */
+  close -> none:
+    eph-mutex_.do:
+      if cached-eph-key_:
+        cached-eph-key_.private-key.der.fill 0
+        cached-eph-key_ = null
+        cached-eph-expires-us_ = 0
+    ticket-sealer_.close
+
 /**
 TLS 1.3 `net.tcp.ServerSocket` wrapper suitable for `http.Server.listen`.
 
@@ -156,17 +176,15 @@ class ServerSocket implements tcp.ServerSocket:
   local-address -> net.SocketAddress:
     return tcp-server-socket_.local-address
 
-  accept -> Socket?:
-    while not closed_:
-      raw/tcp.Socket? := null
-      catch --unwind=(: not closed_):
-        raw = tcp-server-socket_.accept
-      if closed_: return null
-      if raw:
-        return Socket.with-handshake raw (:: | sock allow-empty-eof |
-          ServerHandshake_.perform sock config_ --allow-empty-eof=allow-empty-eof
-        )
-    return null
+  accept -> Socket:
+    if closed_: throw "NOT_CONNECTED"
+    raw := tcp-server-socket_.accept
+    if closed_:
+      catch: raw.close
+      throw "NOT_CONNECTED"
+    return Socket.with-handshake raw (:: | sock allow-empty-eof |
+      ServerHandshake_.perform sock config_ --allow-empty-eof=allow-empty-eof
+    )
 
   close -> none:
     if closed_: return
@@ -195,7 +213,7 @@ class ServerHandshake_:
       --allow-empty-eof/bool -> HandshakeSession?:
     fallback-suite := config.cipher-suites.first as CipherSuite
     record-reader := RecordReader raw-socket.in fallback-suite --require-close-notify=config.require-close-notify
-    record-writer := RecordWriter raw-socket.out fallback-suite
+    record-writer := RecordWriter raw-socket.out fallback-suite --max-plaintext-size=(config.record-size-limit - 1)
     key-schedule/KeySchedule? := null
 
     shared-secret/ByteArray? := null
@@ -225,8 +243,16 @@ class ServerHandshake_:
         hs-reader := HandshakeReader
             (:: record-reader.read-plaintext-handshake-chunk)
             --transcript-sink=(:: | b from to | collector.add b from to)
+            --record-reader=record-reader
 
-        ch1 := parse-client-hello hs-reader criteria
+        ch1/ParsedClientHello? := null
+        ch-err := catch --unwind=(: it is not TlsAlertException or not (record-reader.is-peer-closed and hs-reader.processed == 0)):
+          ch1 = parse-client-hello hs-reader criteria
+        if ch-err or not ch1:
+          if record-reader.is-peer-closed and hs-reader.processed == 0:
+            if allow-empty-eof: return null
+            throw io.Reader.UNEXPECTED-END-OF-READER
+          throw ch-err
         if hs-reader.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing data after ClientHello")
 
@@ -236,7 +262,7 @@ class ServerHandshake_:
         key-schedule = KeySchedule.from-hasher suite (collector.take-hasher suite.hash-size)
         if suite.id != fallback-suite.id:
           record-reader = RecordReader raw-socket.in suite --require-close-notify=config.require-close-notify
-          record-writer = RecordWriter raw-socket.out suite
+          record-writer = RecordWriter raw-socket.out suite --max-plaintext-size=(config.record-size-limit - 1)
 
         did-hrr := false
         ch := ch1
@@ -263,6 +289,7 @@ class ServerHandshake_:
           hs-reader2 := HandshakeReader
               (:: record-reader.read-plaintext-handshake-chunk)
               --transcript-sink=(:: | b from to | ks-ref.add-transcript b from to)
+              --record-reader=record-reader
 
           ch2 := parse-client-hello hs-reader2 criteria2
           if hs-reader2.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
@@ -353,6 +380,7 @@ class ServerHandshake_:
         record-writer.set-write-keys (TrafficKeys.from-secret suite hs-secrets.server-traffic-secret)
         record-reader.set-read-keys (TrafficKeys.from-secret suite hs-secrets.client-traffic-secret)
         record-reader.allow-plaintext-alerts = true
+        record-reader.allow-application-data = false
 
         rsl-for-ee/int? := null
         if ch.record-size-limit:
@@ -405,8 +433,9 @@ class ServerHandshake_:
         // Read client Finished under client_handshake_traffic_secret (supporting fragmented records).
         pre-client-fin-hash := key-schedule.transcript-hash
         fin-reader := HandshakeReader
-            (:: read-encrypted-hs-chunk_ record-reader)
+            (:: record-reader.read-encrypted-handshake-slice --allow-eof=true)
             --transcript-sink=(:: | b from to | key-schedule.add-transcript b from to)
+            --record-reader=record-reader
         fin-hdr := parse-handshake-header fin-reader --expected-type=HS-FINISHED --max-len=suite.hash-size
         if fin-hdr.body-len != suite.hash-size:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid client Finished body length")
@@ -416,7 +445,7 @@ class ServerHandshake_:
         if fin-err:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated client Finished")
         fin-reader.sync-transcript
-        if fin-reader.has-buffered-chunk:
+        if fin-reader.has-buffered-chunk or record-reader.has-buffered-encrypted-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes after client Finished")
 
         expected-client-verify := key-schedule.compute-finished-verify-data
@@ -427,6 +456,7 @@ class ServerHandshake_:
 
         record-reader.allow-ccs = false
         record-reader.allow-plaintext-alerts = false
+        record-reader.allow-application-data = true
         record-reader.set-read-keys (TrafficKeys.from-secret suite app-secrets.client-traffic-secret)
 
         // Issue one stateless NewSessionTicket if client supports psk_dhe_ke.
@@ -479,19 +509,12 @@ class ServerHandshake_:
         exc := exception.value
         if exc is TlsAlertException:
           alert := exc as TlsAlertException
-          if not alert.from-peer:
+          if not alert.from-peer and not record-reader.is-peer-closed:
             write-alert-best-effort record-writer ALERT-LEVEL-FATAL alert.description
         else if exc == DEADLINE-EXCEEDED-ERROR:
           write-alert-best-effort record-writer ALERT-LEVEL-FATAL ALERT-HANDSHAKE-FAILURE
         record-writer.close
         record-reader.close
-
-  static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
-    rec := record-reader.read-encrypted
-    if not rec: return null
-    if rec.content-type != RECORD-TYPE-HANDSHAKE:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected client Finished handshake record")
-    return rec.read-all
 
   static validate-client-hello-common_ ch/ParsedClientHello -> none:
     if not ch.has-supported-versions-ext or not ch.supports-tls13:

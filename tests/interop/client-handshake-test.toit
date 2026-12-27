@@ -84,15 +84,17 @@ test-pure-toit-loopback-and-hrr tmp/string network/net.Client -> none:
   tls-server := ServerSocket raw-listener srv-cfg
 
   srv-task := task::
-    while sock := tls-server.accept:
-      task::
-        try:
-          buf := sock.in.read-all
-          sock.out.write "ECHO:"
-          sock.out.write buf
-          sock.close
-        finally:
-          catch: sock.close
+    catch --unwind=(: it != "NOT_CONNECTED"):
+      while true:
+        sock := tls-server.accept
+        task::
+          try:
+            buf := sock.in.read-all
+            sock.out.write "ECHO:"
+            sock.out.write buf
+            sock.close
+          finally:
+            catch: sock.close
 
   try:
     issued-ticket/ClientSessionTicket? := null
@@ -227,9 +229,9 @@ class AlertFakeServerSocket_ implements tcp.ServerSocket:
     pending_.add sock
     signal_.raise
 
-  accept -> tcp.Socket?:
+  accept -> tcp.Socket:
     while pending_.is-empty:
-      if closed_: return null
+      if closed_: throw "NOT_CONNECTED"
       signal_.wait: (not pending_.is-empty) or closed_
     return pending_.remove-first as tcp.Socket
 
@@ -255,12 +257,14 @@ test-encrypted-handshake-alert tmp/string network/net.Client -> none:
   tls-server := ServerSocket fake-srv srv-cfg
 
   srv-task := task::
-    while ss := tls-server.accept:
-      task::
-        try:
-          catch: ss.in.read
-        finally:
-          catch: ss.close
+    catch --unwind=(: it != "NOT_CONNECTED"):
+      while true:
+        ss := tls-server.accept
+        task::
+          try:
+            catch: ss.in.read
+          finally:
+            catch: ss.close
 
   try:
     // Case 1: Hostname mismatch fails after ServerHello and emits encrypted alert record (23).

@@ -4,6 +4,7 @@
 
 import crypto
 import crypto.hkdf show hkdf-extract hkdf-expand
+import crypto.sha show Sha256 Sha384 Sha512
 import io
 import io show BIG-ENDIAN
 
@@ -120,12 +121,31 @@ class TranscriptCollector_:
     return out
 
   /**
-  Returns the hasher for $hash-size and releases all other candidate hashers.
+  Ensures SHA-256, SHA-384, and SHA-512 transcript hashers are all active
+    (used for TLS 1.2 mTLS when the server requests a signature hash different
+    from the cipher suite PRF hash).
   */
-  take-hasher hash-size/int -> crypto.Checksum:
+  ensure-all-sha2 -> none:
+    if not hashers_.contains 32: hashers_[32] = Sha256
+    if not hashers_.contains 48: hashers_[48] = Sha384
+    if not hashers_.contains 64: hashers_[64] = Sha512
+
+  /**
+  Returns the hasher for $hash-size without dropping the other candidate hashers.
+  */
+  take-hasher hash-size/int --drop-others/bool=true -> crypto.Checksum:
     hasher := hashers_[hash-size]
-    hashers_ = {:}
+    if drop-others:
+      hashers_ = {:}
+    else:
+      hashers_.remove hash-size
     return hasher
+
+  /** Returns all remaining hashers and clears this collector. */
+  take-remaining-hashers -> Map:
+    out := hashers_
+    hashers_ = {:}
+    return out
 
 /**
 Role-agnostic TLS 1.3 transcript hash and key schedule (RFC 8446 Section 7.1).

@@ -111,9 +111,9 @@ class FakeServerSocket_ implements tcp.ServerSocket:
     pending_.add sock
     signal_.raise
 
-  accept -> tcp.Socket?:
+  accept -> tcp.Socket:
     while pending_.is-empty:
-      if closed_: return null
+      if closed_: throw "NOT_CONNECTED"
       signal_.wait: (not pending_.is-empty) or closed_
     return pending_.remove-first as tcp.Socket
 

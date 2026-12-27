@@ -56,11 +56,13 @@ main:
     rsa := clients["RSA-2048"]
     test-mtls network server rsa ["-client_sigalgs", "RSA+SHA256"] --name="TLS 1.2 RSA PKCS#1"
     test-mtls network server rsa ["-client_sigalgs", "rsa_pss_rsae_sha256"] --name="TLS 1.2 RSA-PSS"
-    // A SHA-384 suite needs a SHA-384 signature.
+    // A SHA-384 suite with a SHA-256-only client signature (cross-hash).
     test-mtls network server rsa ["-cipher", "ECDHE-ECDSA-AES256-GCM-SHA384"] --name="TLS 1.2 SHA-384 suite"
     test-mtls network server rsa ["-cipher", "ECDHE-ECDSA-AES256-GCM-SHA384", "-client_sigalgs", "RSA+SHA256"]
         --name="TLS 1.2 SHA-384 suite, only SHA-256 accepted"
-        --expect-failure
+    // A SHA-256 suite with a P-384 client key and SHA-384-only signature (cross-hash).
+    test-mtls network server clients["P-384"] ["-cipher", "ECDHE-ECDSA-AES128-GCM-SHA256", "-client_sigalgs", "ECDSA+SHA384"]
+        --name="TLS 1.2 SHA-256 suite, P-384 with only SHA-384 accepted"
     // In TLS 1.3, the ECDSA hash is bound to the curve.
     test-mtls network server clients["P-384"] ["-client_sigalgs", "ECDSA+SHA256"] --name="TLS 1.3 P-384, only SHA-256 accepted"
         --tls13

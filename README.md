@@ -5,9 +5,9 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
 
 ## Features
 
-- **Zero C-heap SSL record buffers:** Streams handshakes in bounded memory, encrypts AEAD records in 512-byte chunks, and decrypts received data without copying it (the plaintext reuses the buffers of already decrypted ciphertext), with deterministic cleanup and a single reusable per-connection wire buffer.
+- **Zero C-heap SSL record buffers:** Streams handshakes in bounded memory, encrypts AEAD records in 512-byte chunks using two reusable scratch buffers, and decrypts received data in 512-byte chunks reusing the buffers of already decrypted ciphertext, with deterministic cleanup and a single reusable per-connection wire buffer.
 - **Drop-in `net.tcp` interfaces:** `tls13.ServerSocket` implements `net.tcp.ServerSocket` and `tls13.Socket` implements `net.tcp.Socket` (including `tls13.Socket.client` for client connections).
-- **Write coalescing and `socket.out.flush`:** When `no-delay = false`, outgoing writes are corked up to 1024 bytes before encrypting a TLS record to avoid header fragmentation. Corked bytes are drained when the buffer fills, on `socket.out.flush` (or `socket.flush`), when `no-delay = true` is set, or on close. Because nothing flushes corked bytes on a timer, call `socket.out.flush` after the last write of a message.
+- **Write coalescing and `socket.out.flush`:** `no-delay` defaults to `true`. When `no-delay = false` is set, outgoing writes are corked up to 1024 bytes before encrypting a TLS record to avoid header fragmentation. Corked bytes are drained when the buffer fills, on `socket.out.flush` (or `socket.flush`), when `no-delay = true` is set, or on close. Because nothing flushes corked bytes on a timer, call `socket.out.flush` after the last write of a message.
 - **Server cryptographic profile (`ServerConfig`):**
   - Protocol: TLS 1.3 (`0x0304`) only.
   - Key exchange: `secp384r1` (`P-384`) with automatic `HelloRetryRequest` when clients omit `secp384r1` from their initial `key_share`.
@@ -16,7 +16,7 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
   - Handshake admission control: `--max-pending-handshakes` (default `4`) bounds simultaneously in-progress server handshakes; excess connections are closed immediately without blocking `accept` or allocating handshake state. `--max-concurrent-handshakes` (default `1`) bounds concurrent ECDH/signing operations.
 - **Client Web PKI profile (`tls13.Socket.client` & `ClientConfig`):**
   - ECDHE groups: `secp256r1`, `secp384r1`, and `secp521r1` (automatic `HelloRetryRequest`).
-  - Pure-Toit X.509 v3 chain, validity, constraints, and RFC 6125 SAN verification (including IPv4/IPv6 literals and trailing-dot/case-insensitive DNS names) with curated `WEB-PKI-TRUST-ANCHORS` (~10 KB) or 32-byte SPKI SHA-256 pinning (`--spki-pins`).
+  - Pure-Toit X.509 v3 chain, validity, constraints, and RFC 6125 SAN verification (including IPv4/IPv6 literals and trailing-dot/case-insensitive DNS names) with curated `WEB-PKI-TRUST-ANCHORS` (~10 KB in flash). Certificates carrying the `NameConstraints` extension (critical or non-critical) are rejected with `unsupported_certificate`.
   - **SPKI pinning semantics:** Passing `--spki-pins` *without* `--trust-roots` defaults `trust-roots` to `[]` (**pins-only** mode): the leaf or a validly signed CA certificate in the chain must match a pin, and no Web PKI anchor is required. Pass `--trust-roots=tls13.WEB-PKI-TRUST-ANCHORS` (or custom anchors) together with `--spki-pins` to require both an anchored chain and a pin match.
   - Signatures: ECDSA `P-256`/`P-384`/`P-521`, RSA PKCS#1 v1.5 (CA chains via `crypto.rsa`), and RSA-PSS (`0x0804`/`0x0805`/`0x0806`) accelerated via the Toit SDK `bignum.mod-exp` (mbedTLS MPI) primitive (public exponent bounded to `<= 2^17 + 1`).
   - Stateless `ClientSessionTicket` resumption (`psk_dhe_ke`).
@@ -26,7 +26,7 @@ with a TLS 1.2 (`RFC 5246`) fallback for clients.
   - Cipher suites: `TLS_ECDHE_{ECDSA,RSA}_WITH_AES_128_GCM_SHA256`, `..._AES_256_GCM_SHA384`, and `..._CHACHA20_POLY1305_SHA256`. No CBC, RC4, or NULL ciphers.
   - `ServerKeyExchange` signatures: ECDSA, RSA-PSS, and RSA PKCS#1 v1.5 (SHA-256/384/512).
   - Extended master secret (RFC 7627) when the server supports it (`--require-extended-master-secret` to insist), secure renegotiation indication (RFC 5746); renegotiation itself is refused and `HelloRequest` is ignored.
-  - Same certificate validation, `record_size_limit`/`max_fragment_length`, and ALPN as TLS 1.3. Client certificates as in TLS 1.3; the signature must use the hash of the cipher suite (SHA-256, or SHA-384 for the AES-256 suites). No session resumption.
+  - Same certificate validation, `record_size_limit`/`max_fragment_length`, and ALPN as TLS 1.3. Client certificates as in TLS 1.3, supporting any server-accepted SHA-256/384/512 signature scheme (even when different from the cipher suite PRF hash). No session resumption.
   - `Socket.protocol-version` and `Socket.tls12-cipher-suite` report what was negotiated.
   - `ClientConfig --no-tls12` restricts a client to TLS 1.3 and lets the compiler drop the TLS 1.2 code (about 12.7 KB of a 32-bit image).
 - **Stateless server session resumption:** AES-256-GCM `NewSessionTicket` (`psk_dhe_ke`) bound to SNI and ALPN with zero per-session server RAM.
