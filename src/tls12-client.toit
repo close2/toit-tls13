@@ -360,7 +360,7 @@ class Tls12ClientHandshake_:
     if next.body-len != 0:
       throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Non-empty ServerHelloDone")
     hs-reader_.sync-transcript
-    skip-trailing-hello-requests_ hs-reader_ --record-reader=record-reader_
+    skip-trailing-hello-requests_ hs-reader_
 
     eph/EcKeyPair := key-share
     own-eph/EcKeyPair? := null
@@ -423,7 +423,7 @@ class Tls12ClientHandshake_:
       record-reader_.read-tls12-change-cipher-spec
       record-reader_.set-tls12-read-keys server-keys --explicit-nonce-size=suite_.explicit-nonce-size
 
-      fin-reader := HandshakeReader:: read-encrypted-handshake-chunk_
+      fin-reader := HandshakeReader:: read-encrypted-handshake-slice_
       fin-hdr := read-header_ fin-reader --expected-type=HS-FINISHED --max-len=VERIFY-DATA-SIZE_
       if fin-hdr.body-len != VERIFY-DATA-SIZE_:
         throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid server Finished length")
@@ -510,8 +510,10 @@ class Tls12ClientHandshake_:
   Skips `HelloRequest` messages that follow the last message of a server flight
     in the same record. Anything else there is an error.
   */
-  skip-trailing-hello-requests_ reader/HandshakeReader --record-reader/RecordReader?=null -> none:
-    while reader.has-buffered-chunk or (record-reader and record-reader.has-buffered-plaintext-handshake):
+  skip-trailing-hello-requests_ reader/HandshakeReader -> none:
+    while reader.has-buffered-chunk
+        or record-reader_.has-buffered-plaintext-handshake
+        or record-reader_.has-buffered-encrypted-handshake:
       reader.sync-transcript
       // The body isn't read, so any declared size is fine here.
       hdr := reader.defer-transcript: parse-handshake-header reader --max-len=0xff_ffff
@@ -640,10 +642,8 @@ class Tls12ClientHandshake_:
     if not verified:
       throw (TlsAlertException.fatal ALERT-DECRYPT-ERROR "ServerKeyExchange signature invalid")
 
-  read-encrypted-handshake-chunk_ -> ByteArray?:
-    rec := record-reader_.read-encrypted
-    if not rec:
+  read-encrypted-handshake-slice_ -> ByteArray:
+    slice := record-reader_.read-encrypted-handshake-slice
+    if not slice:
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected EOF before server Finished")
-    if rec.content-type != RECORD-TYPE-HANDSHAKE:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted handshake record, got $rec.content-type")
-    return rec.read-all
+    return slice

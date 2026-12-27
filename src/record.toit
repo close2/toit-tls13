@@ -149,6 +149,12 @@ class DecryptedRecord:
 
   constructor .content-type .slices_:
 
+  /** Whether there are unconsumed plaintext bytes. */
+  has-more -> bool:
+    for i := slice-index_; i < slices_.size; i++:
+      if slices_[i] and (slices_[i] as ByteArray).size > 0: return true
+    return false
+
   /**
   Returns the next unconsumed plaintext slice, releasing its reference for GC,
   or `null` once all slices of this record have been consumed.
@@ -448,6 +454,10 @@ class RecordReader:
   ignore-warning-alerts/bool := false
 
   plaintext-hs-remaining_/int := 0
+  // The encrypted handshake record that $read-encrypted-handshake-slice returns piece by piece.
+  handshake-record_/DecryptedRecord? := null
+  // Whether application data is an error, even if it is empty.
+  in-handshake_/bool := false
   peer-closed_/bool := false
   // See $RecordWriter.tls12-explicit-nonce-size_.
   tls12-explicit-nonce-size_/int? := null
@@ -614,6 +624,32 @@ class RecordReader:
     return plaintext-hs-remaining_ > 0
 
   /**
+  Returns the next piece of the peer's encrypted handshake flight, or `null` on
+    an authenticated `close_notify`.
+
+  Must only be used until the peer's `Finished` message: any application data
+    is an error.
+  */
+  read-encrypted-handshake-slice -> ByteArray?:
+    if not handshake-record_:
+      in-handshake_ = true
+      record := read-encrypted
+      in-handshake_ = false
+      if not record: return null
+      if record.content-type != RECORD-TYPE-HANDSHAKE:
+        throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted handshake record, got $record.content-type")
+      handshake-record_ = record
+    slice := handshake-record_.next-slice
+    if not handshake-record_.has-more: handshake-record_ = null
+    return slice
+
+  /**
+  Returns `true` if bytes remain inside the current encrypted handshake record.
+  */
+  has-buffered-encrypted-handshake -> bool:
+    return handshake-record_ != null
+
+  /**
   Reads and authenticates the next encrypted TLS 1.3 record, stripping inner
   padding and handling TLS alerts. Returns `null` on authenticated `close_notify`.
   */
@@ -734,7 +770,7 @@ class RecordReader:
         return DecryptedRecord inner-type slices
 
       if inner-type == RECORD-TYPE-APPLICATION-DATA:
-        if slices.is-empty:
+        if slices.is-empty and not in-handshake_:
           note-control-record
           continue
         return DecryptedRecord inner-type slices
@@ -823,12 +859,14 @@ class RecordReader:
         if record-type == RECORD-TYPE-HANDSHAKE:
           // RFC 5246 Section 6.2.1: no zero-length handshake fragments.
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Empty handshake record")
-        note-control-record
-        continue
+        if not in-handshake_:
+          note-control-record
+          continue
       return DecryptedRecord record-type slices
 
   /** Clears retained traffic keys. */
   close -> none:
+    handshake-record_ = null
     if read-keys_:
       read-keys_.clear
       read-keys_ = null

@@ -470,7 +470,7 @@ class ClientHandshake_:
         record-reader.allow-plaintext-alerts = true
 
         hs-enc-reader := HandshakeReader
-            (:: read-encrypted-hs-chunk_ record-reader)
+            (:: read-encrypted-hs-slice_ record-reader)
             --transcript-sink=(:: | b from to | key-schedule.add-transcript b from to)
 
         ee := parse-encrypted-extensions hs-enc-reader
@@ -526,7 +526,7 @@ class ClientHandshake_:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Invalid server Finished length")
         server-fin := hs-enc-reader.read-bytes fin-hdr.body-len
         hs-enc-reader.sync-transcript
-        if hs-enc-reader.has-buffered-chunk:
+        if hs-enc-reader.has-buffered-chunk or record-reader.has-buffered-encrypted-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes after server Finished")
 
         expected-server-fin := key-schedule.compute-finished-verify-data
@@ -663,13 +663,11 @@ class ClientHandshake_:
     key-schedule.add-transcript cv
     record-writer.write-handshake-flight cv
 
-  static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
-    rec := record-reader.read-encrypted
-    if not rec:
+  static read-encrypted-hs-slice_ record-reader/RecordReader -> ByteArray:
+    slice := record-reader.read-encrypted-handshake-slice
+    if not slice:
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected EOF during server handshake flight")
-    if rec.content-type != RECORD-TYPE-HANDSHAKE:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected encrypted handshake record, got $rec.content-type")
-    return rec.read-all
+    return slice
 
   static find-suite_ suites/List suite-id/int -> CipherSuite?:
     suites.do: | item |

@@ -273,7 +273,13 @@ class ServerHandshake_:
             (:: record-reader.read-plaintext-handshake-chunk)
             --transcript-sink=(:: | b from to | collector.add b from to)
 
-        ch1 := parse-client-hello hs-reader criteria
+        ch1/ParsedClientHello? := null
+        catch --unwind=(: hs-reader.processed != 0 or not record-reader.is-peer-closed):
+          ch1 = parse-client-hello hs-reader criteria
+        if not ch1:
+          // The client closed the connection properly without starting a handshake.
+          if allow-empty-eof: return null
+          throw io.Reader.UNEXPECTED-END-OF-READER
         if hs-reader.has-buffered-chunk or record-reader.has-buffered-plaintext-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing data after ClientHello")
 
@@ -454,7 +460,7 @@ class ServerHandshake_:
         // Read client Finished under client_handshake_traffic_secret (supporting fragmented records).
         pre-client-fin-hash := key-schedule.transcript-hash
         fin-reader := HandshakeReader
-            (:: read-encrypted-hs-chunk_ record-reader)
+            (:: record-reader.read-encrypted-handshake-slice)
             --transcript-sink=(:: | b from to | key-schedule.add-transcript b from to)
         fin-hdr := parse-handshake-header fin-reader --expected-type=HS-FINISHED --max-len=suite.hash-size
         if fin-hdr.body-len != suite.hash-size:
@@ -465,7 +471,7 @@ class ServerHandshake_:
         if fin-err:
           throw (TlsAlertException.fatal ALERT-DECODE-ERROR "Truncated client Finished")
         fin-reader.sync-transcript
-        if fin-reader.has-buffered-chunk:
+        if fin-reader.has-buffered-chunk or record-reader.has-buffered-encrypted-handshake:
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes after client Finished")
 
         expected-client-verify := key-schedule.compute-finished-verify-data
@@ -536,13 +542,6 @@ class ServerHandshake_:
           write-alert-best-effort record-writer ALERT-LEVEL-FATAL ALERT-HANDSHAKE-FAILURE
         record-writer.close
         record-reader.close
-
-  static read-encrypted-hs-chunk_ record-reader/RecordReader -> ByteArray?:
-    rec := record-reader.read-encrypted
-    if not rec: return null
-    if rec.content-type != RECORD-TYPE-HANDSHAKE:
-      throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Expected client Finished handshake record")
-    return rec.read-all
 
   static validate-client-hello-common_ ch/ParsedClientHello -> none:
     if not ch.has-supported-versions-ext or not ch.supports-tls13:

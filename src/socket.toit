@@ -320,8 +320,8 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
         if avail < 5:
           handshake-frag-buffer_ = combined[cursor..].copy
           return
-        if cursor != 0 or combined.size != 5:
-          // RFC 8446 Section 5.1: KeyUpdate must align on a record boundary.
+        if cursor + 5 != combined.size:
+          // RFC 8446 Section 5.1: nothing may follow a KeyUpdate in its record.
           throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Trailing handshake bytes span KeyUpdate boundary")
         handle-key-update_ combined[cursor + 4]
         return
@@ -343,6 +343,8 @@ class Socket extends Object with io.CloseableInMixin implements tcp.Socket:
               --ticket-nonce=parsed.nonce
           new-session-ticket-handler_.call parsed suite_ psk
         cursor += 4 + body-len
+        // The first message was already counted with the record.
+        if cursor < combined.size: record-reader_.note-control-record
         continue
 
       throw (TlsAlertException.fatal ALERT-UNEXPECTED-MESSAGE "Unexpected post-handshake message $msg-type")
